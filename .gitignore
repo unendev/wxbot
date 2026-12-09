@@ -1,5 +1,7 @@
-# Environment and API keys
+# Environment, keys and local databases
 .env
+db_keys.json
+wxbot_memory.db*
 .venv/
 env/
 venv/
@@ -8,8 +10,13 @@ venv/
 __pycache__/
 *.py[cod]
 
-# Temporary screenshots & logs
+# Temporary screenshots, logs and local artifacts
 temp_*.png
 test_*.png
+*.log*
+*.apk
+vdd_package/
+wheels/
+clash_proxies.json
 wechatauto_logs/
 @AutomationLog.txt

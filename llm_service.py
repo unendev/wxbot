@@ -1,74 +1,91 @@
 # -*- coding: utf-8 -*-
 """
-大模型对话服务与多会话记忆隔离管理 (统一兼容层)
+大模型对话服务、联网工具调用与长期记忆协同层
 支持特性：
-1. 双协议支持：OpenAI 兼容接口 (LLM_API_URL / 本地代理) 与 Google 官方接口 (GEMINI_API_KEY)
-2. 多模态原生视觉图文输入 (Base64 inline_data / image_url)
-3. 30 轮多会话严格隔离滑动记忆池 (FIFO)
-4. 微信纯文本输出清洗
-5. 工业级标准 Logging
+1. Function Calling 联网工具：web_search / fetch_url / search_memory
+2. 本地 SQLite 长期记忆：自动记录群聊/私聊流水、注入精简事实摘要、后台异步浓缩
+3. 多模态视觉输入 + 30 轮滑动上下文
+4. 克制型真人水群判定 (maybe_proactive_reply)
 """
+import base64
+import json
+import logging
 import os
 import re
 import time
-import base64
-import logging
+from datetime import datetime
 from pathlib import Path
+from typing import Dict, List, Optional
+
 import requests
 from dotenv import load_dotenv
 
+import memory_store
+
 logger = logging.getLogger("wxbot.llm")
 
-# 加载 .env
 env_path = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=env_path)
 
 LLM_API_URL = os.getenv("LLM_API_URL", "").strip()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-flash").strip()
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
 
 MAX_HISTORY_TURNS = 30
 SESSION_TIMEOUT_SECONDS = 1800
-memory_pool = {}
+memory_pool: Dict[str, Dict] = {}
+
+TOOLS_SCHEMA = [
+    {"type": "deepseek_web_search"},
+    {"type": "deepseek_read_url"},
+    {
+        "type": "function",
+        "function": {
+            "name": "search_memory",
+            "description": "从当前会话的长期记忆库中按关键词检索历史对话记录（如之前聊过的人、事、约定、链接等）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要回忆的关键词"}
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
 
 def clean_markdown_to_text(md_text: str) -> str:
-    """终极 Markdown 清洗转换器：彻底剔除引用符(>)、粗斜体(**)、代码块(```)、标题(#)等所有标记"""
+    """将大模型输出的 Markdown 清洗为干净的微信纯文本"""
     if not md_text:
         return ""
     t = md_text
-    # 1. 移除代码块标记 (保留代码块内文字)
     t = re.sub(r"```[\w]*\n?([\s\S]*?)```", r"\1", t)
-    # 2. 移除行内代码 `code`
     t = re.sub(r"`([^`]+)`", r"\1", t)
-    # 3. 移除粗体、斜体、删除线 **text**, *text*, ~~text~~, __text__
     t = re.sub(r"\*\*([^*]+)\*\*", r"\1", t)
     t = re.sub(r"\*([^*]+)\*", r"\1", t)
     t = re.sub(r"__([^_]+)__", r"\1", t)
     t = re.sub(r"~~([^~]+)~~", r"\1", t)
-    # 4. 移除标题符号 # Header
     t = re.sub(r"^#{1,6}\s*", "", t, flags=re.MULTILINE)
-    # 5. 移除 Markdown 引用符号 > Blockquote (核心修复)
     t = re.sub(r"^\s*>\s*", "", t, flags=re.MULTILINE)
-    # 6. 移除无序列表符号 - list, * list, + list
     t = re.sub(r"^\s*[-*+]\s+", "", t, flags=re.MULTILINE)
-    # 7. 移除分割线 ---, ***, ___
     t = re.sub(r"^\s*[-*_]{3,}\s*$", "", t, flags=re.MULTILINE)
-    # 8. 移除超链接 [text](url) -> text, ![img](url) -> ""
     t = re.sub(r"!\[(.*?)\]\(.*?\)", r"\1", t)
     t = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", t)
-    # 9. 压缩多余空行
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
-def get_or_create_session(chat_name: str) -> list:
+
+def get_or_create_session(chat_name: str) -> List[Dict]:
     now = time.time()
     if chat_name in memory_pool:
         session_data = memory_pool[chat_name]
         if now - session_data["last_time"] > SESSION_TIMEOUT_SECONDS:
-            logger.info("Session '%s' expired (>30m inactive), resetting memory context", chat_name)
+            logger.info("Session '%s' expired (>30m inactive), resetting short-term buffer", chat_name)
             memory_pool[chat_name] = {"history": [], "last_time": now}
         else:
             session_data["last_time"] = now
@@ -76,10 +93,131 @@ def get_or_create_session(chat_name: str) -> list:
         memory_pool[chat_name] = {"history": [], "last_time": now}
     return memory_pool[chat_name]["history"]
 
-def call_llm(chat_name: str, user_prompt: str, image_path: Path = None) -> str:
+
+def record_observer_message(chat_name: str, sender_name: str, text: str):
+    """记录群里未 @ 机器人的消息：写入长期库并保留在短期滑窗中供上下文连贯理解"""
+    if not text:
+        return
+    memory_store.append_message(chat_name, "observer", text, sender_name=sender_name)
+    history = get_or_create_session(chat_name)
+    line = f"【{sender_name}】: {text}" if sender_name else text
+    history.append({"role": "user", "content": line})
+    if len(history) > MAX_HISTORY_TURNS * 2:
+        memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
+
+
+def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
+    try:
+        args = json.loads(args_raw) if args_raw else {}
+    except Exception:
+        args = {}
+
+    if fn_name == "search_memory":
+        return memory_store.search_memory(chat_name, args.get("query", ""))
+    return f"未知工具: {fn_name}"
+
+
+def _summarize_history(old_summary: str, transcript: str) -> str:
+    """由后台线程调用，将新增对话浓缩进 ~250 字长期记忆摘要"""
+    if not LLM_API_URL or not LLM_API_KEY:
+        return old_summary
+    prompt = (
+        "请把下面新增的聊天记录提炼合并到既有长期记忆摘要中。\n"
+        "要求：\n"
+        "1. 只保留有长期价值的客观事实：群友/对方的称呼、身份偏好、关键约定、常聊梗、重要事件；\n"
+        "2. 剔除寒暄废话和一次性琐事；\n"
+        "3. 输出纯文本，总字数严格控制在 250 字以内。\n\n"
+        f"【既有摘要】：{old_summary or '（无）'}\n\n"
+        f"【新增对话】：\n{transcript}"
+    )
+    try:
+        resp = requests.post(
+            LLM_API_URL,
+            headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": LLM_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+            },
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            txt = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+            return clean_markdown_to_text(txt)
+    except Exception as e:
+        logger.warning("Summarizer call failed: %s", e)
+    return old_summary
+
+
+def _build_system_prompt(chat_name: str) -> Dict[str, str]:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    long_summary = memory_store.get_summary(chat_name)
+    memory_block = f"\n【长期记忆摘要】：\n{long_summary}\n" if long_summary else ""
+    return {
+        "role": "system",
+        "content": (
+            "你是一个博学、严谨、语言机智风趣且接地气的微信聊天助手。\n"
+            f"当前真实时间：{now_str}。\n"
+            "工作规范：\n"
+            "1. 简明扼要，直击本质，日常交流控制在 50~100 字以内，不用客套开场白；严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有用户明确要求详析或写代码时按需展开。\n"
+            "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
+            "3. 遇到时事、新发布的产品/模型、天气、你不确定的事实或用户发来网页链接时，必须主动调用联网搜索（deepseek_web_search / deepseek_read_url）核实后再答，严禁凭旧记忆瞎猜。\n"
+            "4. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索。\n"
+            f"{memory_block}"
+        ),
+    }
+
+
+def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7) -> str:
+    headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
+    working_msgs = list(messages)
+
+    for step in range(4):
+        payload = {
+            "model": LLM_MODEL,
+            "messages": working_msgs,
+            "temperature": temperature,
+        }
+        if step < 3:
+            payload["tools"] = TOOLS_SCHEMA
+        resp = requests.post(LLM_API_URL, headers=headers, json=payload, timeout=35)
+        if resp.status_code != 200:
+            logger.error("[%s] LLM API returned HTTP %d: %s", chat_name, resp.status_code, resp.text[:300])
+            return f"【服务异常】大模型返回 HTTP {resp.status_code}"
+
+        msg_obj = resp.json()["choices"][0]["message"]
+        tool_calls = msg_obj.get("tool_calls") or []
+        if not tool_calls or step == 3:
+            return (msg_obj.get("content") or "").strip()
+
+        # 保留完整 assistant 消息（兼容 DeepSeek reasoning_content 字段）
+        assistant_msg = {
+            "role": "assistant",
+            "content": msg_obj.get("content") or "",
+            "tool_calls": tool_calls,
+        }
+        if "reasoning_content" in msg_obj and msg_obj["reasoning_content"] is not None:
+            assistant_msg["reasoning_content"] = msg_obj["reasoning_content"]
+        working_msgs.append(assistant_msg)
+
+        for tc in tool_calls:
+            fn_info = tc.get("function") or {}
+            fn_name = fn_info.get("name", "")
+            fn_args = fn_info.get("arguments", "{}")
+            logger.info("[%s] Tool call -> %s(%s)", chat_name, fn_name, fn_args[:100])
+            result_str = _execute_tool(chat_name, fn_name, fn_args)
+            working_msgs.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id", ""),
+                "content": result_str[:3500],
+            })
+
+    return ""
+
+
+def call_llm(chat_name: str, user_prompt: str, image_path: Optional[Path] = None, sticky_followup: bool = False) -> str:
     history = get_or_create_session(chat_name)
 
-    # 1. 优先使用 OpenAI 兼容模式 (LLM_API_URL)
     if LLM_API_URL:
         user_content = []
         if image_path and image_path.exists():
@@ -92,57 +230,60 @@ def call_llm(chat_name: str, user_prompt: str, image_path: Path = None) -> str:
 
         if user_prompt:
             user_content.append({"type": "text", "text": user_prompt})
-
         if not user_content:
             return ""
 
-        # 兼容简易单文本形式
         final_user_msg = user_prompt if (len(user_content) == 1 and not image_path) else user_content
-
-        # 微信即时聊天人格与精炼度规范 (博学严谨、机智风趣、短小精悍)
-        system_persona_rule = {
-            "role": "system",
-            "content": (
-                "你是一个博学、严谨且语言机智风趣的百科全书助手。\n"
-                "聊天规范：\n"
-                "1. 简明扼要，直击本质，通俗易懂；日常交流控制在 50~100 字以内，杜绝冗长废话；\n"
-                "2. 不讲无意义的客套开场白，直接给出高质量核心解答；\n"
-                "3. 保持机智、幽默且富有智慧的聊天语气；唯有在用户明确要求详细分析、总结长文或编写代码时，方可按需展开长篇回复。"
-            )
-        }
-
-        messages = [system_persona_rule] + history + [{"role": "user", "content": final_user_msg}]
-        payload = {
-            "model": LLM_MODEL,
-            "messages": messages,
-            "temperature": 0.7
-        }
-        headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
+        sys_msg = _build_system_prompt(chat_name)
+        if sticky_followup:
+            sys_msg = {
+                "role": "system",
+                "content": (
+                    sys_msg["content"]
+                    + "\n【当前群聊粘性追问规则】：你刚在这个群里被 @ 过并正在参与对话。"
+                    "如果这句（或这张图）是接着追问你、回应你或需要你接话，请正常回复；"
+                    "如果明显是群友之间自己聊起来了、话题转向别人或不需要你再说话，请**只回复 `[SILENT]`**，不要多说一个字。"
+                ),
+            }
+        messages = [sys_msg] + history + [{"role": "user", "content": final_user_msg}]
 
         t0 = time.time()
         try:
-            resp = requests.post(LLM_API_URL, headers=headers, json=payload, timeout=45)
+            raw_text = _post_chat_with_tools(chat_name, messages, temperature=LLM_TEMPERATURE)
             cost = time.time() - t0
-            if resp.status_code == 200:
-                raw_text = resp.json()["choices"][0]["message"]["content"].strip()
-                clean_reply = clean_markdown_to_text(raw_text)
+            if not raw_text:
+                return ""
+            if raw_text.startswith("【服务异常】"):
+                return raw_text
+            if sticky_followup and "[SILENT]" in raw_text.upper():
+                logger.info("[%s] Sticky session yielded [SILENT], exiting follow-up window", chat_name)
+                return ""
 
-                history.append({"role": "user", "content": final_user_msg})
-                history.append({"role": "assistant", "content": clean_reply})
-                if len(history) > MAX_HISTORY_TURNS * 2:
-                    history = history[-MAX_HISTORY_TURNS * 2:]
-                    memory_pool[chat_name]["history"] = history
+            clean_reply = clean_markdown_to_text(raw_text)
 
-                logger.info("[%s] LLM generation succeeded (duration: %.2fs, memory: %d/%d)", chat_name, cost, len(history)//2, MAX_HISTORY_TURNS)
-                return clean_reply
-            else:
-                logger.error("[%s] LLM API returned HTTP %d: %s", chat_name, resp.status_code, resp.text)
-                return f"【服务异常】大模型返回 HTTP {resp.status_code}"
+            # 写入短期滑窗与本地 SQLite 长期记忆
+            text_for_log = user_prompt if user_prompt else "[发送了一张图片]"
+            if image_path and user_prompt:
+                text_for_log = f"[附带图片] {user_prompt}"
+            memory_store.append_message(chat_name, "user", text_for_log)
+            memory_store.append_message(chat_name, "assistant", clean_reply)
+            memory_store.maybe_summarize_async(chat_name, _summarize_history)
+
+            # 短期滑窗中对纯文本留存，避免旧图 base64 撑爆后续上下文
+            history.append({"role": "user", "content": text_for_log})
+            history.append({"role": "assistant", "content": clean_reply})
+            if len(history) > MAX_HISTORY_TURNS * 2:
+                memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
+
+            logger.info(
+                "[%s] LLM generation succeeded (duration: %.2fs, memory: %d/%d)",
+                chat_name, cost, len(memory_pool[chat_name]["history"]) // 2, MAX_HISTORY_TURNS
+            )
+            return clean_reply
         except Exception as e:
             logger.error("[%s] LLM request exception: %s", chat_name, e)
             return "大模型连接超时，请稍后再试。"
 
-    # 2. 官方 Google Gemini 协议
     elif GEMINI_API_KEY:
         url = f"{GEMINI_BASE_URL}/v1beta/models/{LLM_MODEL or 'gemini-2.0-flash'}:generateContent?key={GEMINI_API_KEY}"
         user_parts = []
@@ -152,33 +293,75 @@ def call_llm(chat_name: str, user_prompt: str, image_path: Path = None) -> str:
             user_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
         if user_prompt:
             user_parts.append({"text": user_prompt})
-
         contents = list(history) + [{"role": "user", "parts": user_parts}]
-        payload = {
-            "contents": contents,
-            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048}
-        }
-        t0 = time.time()
         try:
-            resp = requests.post(url, json=payload, timeout=45)
-            cost = time.time() - t0
+            resp = requests.post(url, json={"contents": contents, "generationConfig": {"temperature": 0.7}}, timeout=35)
             if resp.status_code == 200:
-                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                clean_reply = clean_markdown_to_text(raw_text)
+                clean_reply = clean_markdown_to_text(resp.json()["candidates"][0]["content"]["parts"][0]["text"])
                 history.append({"role": "user", "parts": user_parts})
                 history.append({"role": "model", "parts": [{"text": clean_reply}]})
                 if len(history) > MAX_HISTORY_TURNS * 2:
-                    history = history[-MAX_HISTORY_TURNS * 2:]
-                    memory_pool[chat_name]["history"] = history
-                logger.info("[%s] LLM generation succeeded (duration: %.2fs, memory: %d/%d)", chat_name, cost, len(history)//2, MAX_HISTORY_TURNS)
+                    memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
                 return clean_reply
-            else:
-                logger.error("[%s] Gemini API returned HTTP %d: %s", chat_name, resp.status_code, resp.text)
-                return f"【服务异常】Gemini API 返回 HTTP {resp.status_code}"
         except Exception as e:
             logger.error("[%s] Gemini request exception: %s", chat_name, e)
-            return "大模型连接超时，请稍后再试。"
+        return "大模型连接超时，请稍后再试。"
 
-    else:
-        logger.error("No LLM configuration found in .env")
-        return "【系统提示】尚未配置大模型 API，请检查 .env 文件。"
+    logger.error("No LLM configuration found in .env")
+    return "【系统提示】尚未配置大模型 API，请检查 .env 文件。"
+
+
+def maybe_proactive_reply(chat_name: str) -> str:
+    """
+    克制型真人水群判定：阅读最近群聊流水，自行判断是否值得自然插一句。
+    不值得插嘴时返回空字符串。
+    """
+    if not LLM_API_URL or not LLM_API_KEY:
+        return ""
+
+    recent = memory_store.get_recent_messages(chat_name, limit=10)
+    if len(recent) < 4:
+        return ""
+
+    lines = []
+    for role, sender, content, _ in recent:
+        who = "我(机器人)" if role == "assistant" else (sender or "群友")
+        lines.append(f"{who}: {content[:140]}")
+    transcript = "\n".join(lines)
+
+    long_summary = memory_store.get_summary(chat_name)
+    summary_hint = f"\n【群长期背景】：{long_summary}\n" if long_summary else ""
+
+    sys_msg = {
+        "role": "system",
+        "content": (
+            "你是一个在亲友小群里潜水的真人性格群友（冷静、机智、懂梗、接地气，绝不端着，绝不说客服套话）。\n"
+            "现在群里没人 @ 你。请你阅读最近几句聊天记录，自己判断要不要顺便冒泡接一句。\n"
+            "铁律：\n"
+            "1. 如果话题平淡、别人正在严肃私聊、你插不上嘴或没必要刷存在感，请**只回复 `[SILENT]`** 三个字+括号，不要多说一个字；\n"
+            "2. 只有当你真有好玩的吐槽、神补刀、或者正好能用一句话帮上忙时，才自然发一句 **15~50 字** 的短回复；\n"
+            "3. 如果需要核实某个时事/事实才能接上梗，可以先调用联网搜索再决定。\n"
+            f"{summary_hint}"
+        ),
+    }
+    user_msg = {"role": "user", "content": f"以下是群里刚聊的几句话：\n{transcript}\n\n请决定保持 `[SILENT]` 还是自然冒泡一句："}
+
+    try:
+        raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8)
+        if not raw or "[SILENT]" in raw.upper():
+            return ""
+        clean_reply = clean_markdown_to_text(raw)
+        if not clean_reply or len(clean_reply) > 120:
+            return ""
+
+        memory_store.append_message(chat_name, "assistant", clean_reply)
+        history = get_or_create_session(chat_name)
+        history.append({"role": "assistant", "content": clean_reply})
+        if len(history) > MAX_HISTORY_TURNS * 2:
+            memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
+
+        logger.info("[%s] Proactive group interjection triggered: '%s'", chat_name, clean_reply)
+        return clean_reply
+    except Exception as e:
+        logger.debug("[%s] Proactive check error: %s", chat_name, e)
+        return ""

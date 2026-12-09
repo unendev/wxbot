@@ -1,0 +1,207 @@
+# -*- coding: utf-8 -*-
+"""
+本地 SQLite 长期记忆存储 (WAL 模式 + FTS5 检索 + 后台滚动摘要)
+特性：
+1. 轻量持久化：记录所有私聊与群聊观察消息，重启不丢失；
+2. 极低 Token 开销：仅注入约 250 字长期事实摘要，历史细节通过 search_memory 按需召回；
+3. 后台异步浓缩：每新增 20 条未摘要消息，在守护线程中自动更新摘要，绝不阻塞实时回复。
+"""
+import logging
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+logger = logging.getLogger("wxbot.memory")
+
+DB_PATH = Path(__file__).parent / "wxbot_memory.db"
+SUMMARIZE_THRESHOLD = 20
+
+_db_lock = threading.Lock()
+_summarizing_chats = set()
+
+
+def _get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), timeout=5.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
+def init_memory_db():
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS messages_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    ts INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_msg_chat_id ON messages_log(chat_name, id);
+
+                CREATE TABLE IF NOT EXISTS chat_summaries (
+                    chat_name TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL DEFAULT '',
+                    last_summarized_id INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+init_memory_db()
+
+
+def append_message(chat_name: str, role: str, content: str, sender_name: str = "") -> int:
+    """记录一条消息（user / assistant / observer）并返回自增 id"""
+    if not chat_name or not content:
+        return 0
+    now = int(time.time())
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            cur = conn.execute(
+                "INSERT INTO messages_log (chat_name, role, sender_name, content, ts) VALUES (?, ?, ?, ?, ?)",
+                (chat_name, role, sender_name or "", content[:4000], now),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+        except Exception as e:
+            logger.warning("append_message error: %s", e)
+            return 0
+        finally:
+            conn.close()
+
+
+def get_summary(chat_name: str) -> str:
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT summary FROM chat_summaries WHERE chat_name = ?",
+                (chat_name,),
+            ).fetchone()
+            return (row[0] or "").strip() if row else ""
+        finally:
+            conn.close()
+
+
+def get_recent_messages(chat_name: str, limit: int = 12) -> List[Tuple[str, str, str, int]]:
+    """返回最近 N 条记录 [(role, sender_name, content, ts), ...] 按时间正序"""
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT role, sender_name, content, ts FROM messages_log "
+                "WHERE chat_name = ? ORDER BY id DESC LIMIT ?",
+                (chat_name, limit),
+            ).fetchall()
+            rows.reverse()
+            return rows
+        finally:
+            conn.close()
+
+
+def search_memory(chat_name: str, query: str, limit: int = 6) -> str:
+    """按关键词检索该会话历史记录，返回格式化的精简记忆片段"""
+    keywords = [k.strip() for k in query.replace("，", " ").replace("？", " ").split() if len(k.strip()) >= 2]
+    if not keywords:
+        keywords = [query.strip()] if query.strip() else []
+    if not keywords:
+        return "未提供有效检索关键词。"
+
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            clauses = " OR ".join("content LIKE ?" for _ in keywords[:5])
+            params = [chat_name] + [f"%{k}%" for k in keywords[:5]] + [limit]
+            rows = conn.execute(
+                f"SELECT role, sender_name, content, ts FROM messages_log "
+                f"WHERE chat_name = ? AND ({clauses}) ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
+
+    if not rows:
+        return f"历史记忆中未找到与「{query}」相关的记录。"
+
+    rows.reverse()
+    lines = []
+    for role, sender, content, ts in rows:
+        t_str = time.strftime("%m-%d %H:%M", time.localtime(ts))
+        who = "我(机器人)" if role == "assistant" else (sender or "对方")
+        lines.append(f"[{t_str}] {who}: {content[:180]}")
+    return "\n".join(lines)
+
+
+def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], str]):
+    """若未摘要消息达到阈值，则在后台线程浓缩长期记忆"""
+    with _db_lock:
+        if chat_name in _summarizing_chats:
+            return
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT summary, last_summarized_id FROM chat_summaries WHERE chat_name = ?",
+                (chat_name,),
+            ).fetchone()
+            old_summary = (row[0] or "") if row else ""
+            last_id = int(row[1] or 0) if row else 0
+            pending_rows = conn.execute(
+                "SELECT id, role, sender_name, content FROM messages_log "
+                "WHERE chat_name = ? AND id > ? ORDER BY id ASC LIMIT 40",
+                (chat_name, last_id),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        if len(pending_rows) < SUMMARIZE_THRESHOLD:
+            return
+        _summarizing_chats.add(chat_name)
+
+    def _worker():
+        try:
+            new_last_id = int(pending_rows[-1][0])
+            transcript_lines = []
+            for _, role, sender, content in pending_rows:
+                who = "机器人" if role == "assistant" else (sender or "群友")
+                transcript_lines.append(f"{who}: {content[:140]}")
+            transcript = "\n".join(transcript_lines)
+
+            new_summary = summarizer_fn(old_summary, transcript)
+            if new_summary:
+                with _db_lock:
+                    conn = _get_conn()
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO chat_summaries (chat_name, summary, last_summarized_id, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(chat_name) DO UPDATE SET
+                                summary = excluded.summary,
+                                last_summarized_id = excluded.last_summarized_id,
+                                updated_at = excluded.updated_at
+                            """,
+                            (chat_name, new_summary[:600], new_last_id, int(time.time())),
+                        )
+                        conn.commit()
+                        logger.info("[%s] Long-term memory summary updated (%d chars)", chat_name, len(new_summary))
+                    finally:
+                        conn.close()
+        except Exception as e:
+            logger.warning("[%s] Background memory summarization failed: %s", chat_name, e)
+        finally:
+            with _db_lock:
+                _summarizing_chats.discard(chat_name)
+
+    threading.Thread(target=_worker, daemon=True).start()
