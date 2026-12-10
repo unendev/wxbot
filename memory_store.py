@@ -7,6 +7,7 @@
 3. 后台异步浓缩：每新增 20 条未摘要消息，在守护线程中自动更新摘要，绝不阻塞实时回复。
 """
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -16,7 +17,20 @@ from typing import Callable, List, Optional, Tuple
 logger = logging.getLogger("wxbot.memory")
 
 DB_PATH = Path(__file__).parent / "wxbot_memory.db"
+GROUP_NOTES_DIR = Path(__file__).parent / "group_notes"
 SUMMARIZE_THRESHOLD = 20
+
+DEFAULT_DIET_NOTE_TEMPLATE = """# 家庭饮食档案（饮食群）
+
+## 家庭成员与健康偏好
+- 待记录（如：妈妈口味偏好、忌口、血压/血糖/肠胃注意事项等）
+
+## 厨房设备与常备食材
+- 待记录（如：空气炸锅/电饭煲/炒锅、常买食材）
+
+## 近期饮食与改善记录
+- 待记录
+"""
 
 _db_lock = threading.Lock()
 _summarizing_chats = set()
@@ -142,6 +156,49 @@ def search_memory(chat_name: str, query: str, limit: int = 6) -> str:
         who = "我(机器人)" if role == "assistant" else (sender or "对方")
         lines.append(f"[{t_str}] {who}: {content[:180]}")
     return "\n".join(lines)
+
+
+def _safe_note_path(chat_name: str) -> Path:
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (chat_name or "default").strip()).strip(".")
+    if not safe_name:
+        safe_name = "default"
+    GROUP_NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    return GROUP_NOTES_DIR / f"{safe_name}.md"
+
+
+def get_group_note(chat_name: str) -> str:
+    """读取本群专属 Markdown 档案；若为饮食群且首次使用则初始化干净模板"""
+    if not chat_name:
+        return ""
+    p = _safe_note_path(chat_name)
+    if not p.exists():
+        if "饮食" in chat_name:
+            try:
+                p.write_text(DEFAULT_DIET_NOTE_TEMPLATE, encoding="utf-8")
+                return DEFAULT_DIET_NOTE_TEMPLATE.strip()
+            except Exception:
+                return ""
+        return ""
+    try:
+        return p.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception as e:
+        logger.warning("get_group_note error: %s", e)
+        return ""
+
+
+def save_group_note(chat_name: str, content: str) -> str:
+    """安全更新本群专属 Markdown 档案（限制在 group_notes/ 目录内，总长不超过 1500 字）"""
+    if not chat_name or not (content or "").strip():
+        return "档案内容为空，未更新。"
+    p = _safe_note_path(chat_name)
+    clean_content = content.strip()[:1500]
+    try:
+        p.write_text(clean_content + "\n", encoding="utf-8")
+        logger.info("[%s] Group note updated (%s, %d chars)", chat_name, p.name, len(clean_content))
+        return f"已更新档案 {p.name}（{len(clean_content)} 字）。"
+    except Exception as e:
+        logger.warning("save_group_note error: %s", e)
+        return f"档案写入失败: {e}"
 
 
 def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], str]):

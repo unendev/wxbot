@@ -2,6 +2,7 @@
 .env
 db_keys.json
 wxbot_memory.db*
+group_notes/
 .venv/
 env/
 venv/

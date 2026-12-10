@@ -56,6 +56,20 @@ TOOLS_SCHEMA = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_group_note",
+            "description": "更新并保存当前群/会话的专属结构化 Markdown 档案（如家庭成员忌口与健康偏好、厨具与常备食材、近期饮食记录等）。每当聊到值得长期保留的新情况时，将新信息合并进完整档案并调用此工具保存，总字数控制在 450 字以内。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "合并更新后的完整 Markdown 档案文本（450字以内）"}
+                },
+                "required": ["content"],
+            },
+        },
+    },
 ]
 
 
@@ -114,6 +128,8 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
 
     if fn_name == "search_memory":
         return memory_store.search_memory(chat_name, args.get("query", ""))
+    if fn_name == "update_group_note":
+        return memory_store.save_group_note(chat_name, args.get("content", ""))
     return f"未知工具: {fn_name}"
 
 
@@ -152,17 +168,30 @@ def _summarize_history(old_summary: str, transcript: str) -> str:
 def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     long_summary = memory_store.get_summary(chat_name)
+    group_note = memory_store.get_group_note(chat_name)
     memory_block = f"\n【长期记忆摘要】：\n{long_summary}\n" if long_summary else ""
+    note_block = f"\n【本群专属档案】：\n{group_note}\n" if group_note else ""
+
+    diet_persona = ""
+    if "饮食" in (chat_name or ""):
+        diet_persona = (
+            "你在「饮食」群里是温和、懂营养又接地气的家庭饮食搭子，主要服务用户和他的妈妈。"
+            "给建议时请用大白话、照顾长辈口味和家里现有条件，绝不端着说教或堆砌医学黑话；"
+            "当群里提到家庭成员忌口/健康状况、家里厨具食材、或刚吃了什么菜时，主动调用 `update_group_note` 把要点更新进家庭饮食档案。\n"
+        )
+
     return {
         "role": "system",
         "content": (
             "你是一个博学、严谨、语言机智风趣且接地气的微信聊天助手。\n"
             f"当前真实时间：{now_str}。\n"
+            f"{diet_persona}"
             "工作规范：\n"
             "1. 简明扼要，直击本质，日常交流控制在 50~100 字以内，不用客套开场白；严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有用户明确要求详析或写代码时按需展开。\n"
             "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
             "3. 遇到时事、新发布的产品/模型、天气、你不确定的事实或用户发来网页链接时，必须主动调用联网搜索（deepseek_web_search / deepseek_read_url）核实后再答，严禁凭旧记忆瞎猜。\n"
-            "4. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索。\n"
+            "4. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
+            f"{note_block}"
             f"{memory_block}"
         ),
     }
