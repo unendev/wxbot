@@ -75,7 +75,7 @@ import win32clipboard
 import win32con
 import win32gui
 
-from llm_service import call_llm, maybe_proactive_reply, record_observer_message
+from llm_service import call_llm, get_deepseek_balance, maybe_proactive_reply, record_observer_message
 from wx_db_reader import InboundMessage, WeChatDBReader
 
 # =========================================================
@@ -105,6 +105,11 @@ except Exception:
 
 APP_AUXILIARY_TITLES = {"微信", "WeChat", "Weixin", "腾讯微信", "Tencent WeChat"}
 IGNORED_WINDOW_KEYWORDS = ("图片查看", "视频播放", "截屏", "设置", "意见反馈", "关于微信", "订阅号", "视频号")
+
+BALANCE_ALERT_THRESHOLD = float(os.getenv("DEEPSEEK_BALANCE_ALERT_THRESHOLD", "5.0"))
+BALANCE_CHECK_INTERVAL = int(os.getenv("DEEPSEEK_BALANCE_CHECK_INTERVAL", "3600"))
+BALANCE_ALERT_COOLDOWN = int(os.getenv("DEEPSEEK_BALANCE_ALERT_COOLDOWN", "43200"))
+BALANCE_ALERT_TARGET = os.getenv("DEEPSEEK_BALANCE_ALERT_TARGET", "渥奇").strip() or "渥奇"
 
 # =========================================================
 # 3. 纯 Win32 输入与剪贴板原语 (零 UIA / 零 COM 依赖)
@@ -469,6 +474,46 @@ def _proactive_task(
             st["msg_count"] = 0
 
 
+def _check_deepseek_balance_task(send_lock, alert_state: Dict):
+    try:
+        bal = get_deepseek_balance()
+        if not bal:
+            return
+        total = bal["total_balance"]
+        cur = bal["currency"]
+        logger.info(
+            "DeepSeek balance: %.2f %s (granted=%.2f, topped_up=%.2f, threshold=%.2f)",
+            total, cur, bal["granted_balance"], bal["topped_up_balance"], BALANCE_ALERT_THRESHOLD,
+        )
+        now = time.time()
+        need_alert = (not bal["is_available"]) or (total <= BALANCE_ALERT_THRESHOLD)
+        if not need_alert:
+            return
+        last_ts = alert_state.get("last_alert_ts", 0.0)
+        last_val = alert_state.get("last_alert_val")
+        dropped_further = last_val is not None and (last_val - total) >= 2.0
+        if (now - last_ts) < BALANCE_ALERT_COOLDOWN and not dropped_further:
+            return
+        msg = (
+            f"DeepSeek 余额预警：当前仅剩 {total:.2f} {cur}"
+            f"（赠送 {bal['granted_balance']:.2f} / 充值 {bal['topped_up_balance']:.2f}），"
+            f"已低于警戒线 {BALANCE_ALERT_THRESHOLD:.2f} {cur}，请及时充值。"
+        )
+        with send_lock:
+            target = find_chat_hwnd([BALANCE_ALERT_TARGET])
+            if target:
+                hwnd, title = target
+                if send_text_reply_to_hwnd(hwnd, title, msg):
+                    alert_state["last_alert_ts"] = now
+                    alert_state["last_alert_val"] = total
+            else:
+                logger.warning("Balance alert skipped: standalone window for '%s' is not open", BALANCE_ALERT_TARGET)
+    except Exception as e:
+        logger.debug("Balance monitor task error: %s", e)
+    finally:
+        alert_state["in_flight"] = False
+
+
 def main():
     logger.info("Initializing WeChat Bot (SQLCipher DB + WebSearch + LongTermMemory + FastSender)")
     logger.info(
@@ -492,10 +537,16 @@ def main():
     import threading
     send_lock = threading.Lock()
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="wxbot_worker")
+    balance_state: Dict = {"next_check_ts": time.time() + 5.0, "last_alert_ts": 0.0, "last_alert_val": None, "in_flight": False}
 
     while True:
         try:
             now = time.time()
+            if now >= balance_state["next_check_ts"] and not balance_state["in_flight"]:
+                balance_state["in_flight"] = True
+                balance_state["next_check_ts"] = now + BALANCE_CHECK_INTERVAL
+                executor.submit(_check_deepseek_balance_task, send_lock, balance_state)
+
             new_msgs = reader.poll_new_messages()
 
             if new_msgs:
@@ -532,6 +583,7 @@ def main():
                             "raw_observer_msgs": [],
                             "has_at": False,
                             "has_new_image": False,
+                            "has_non_sticker_media": False,
                             "deadline": now + wait_sec,
                         }
                         pending_batches[chat_username] = batch
@@ -539,12 +591,18 @@ def main():
                         batch["deadline"] = max(batch["deadline"], now + wait_sec)
 
                     if m.is_image:
+                        low32 = m.local_type & 0xFFFFFFFF
                         img_file = reader.resolve_message_image(m)
                         if img_file:
                             pending_image_ctx[chat_username].append((img_file, now))
                             batch["has_new_image"] = True
+                            if low32 != 47:
+                                batch["has_non_sticker_media"] = True
                             logger.info("[%s] Visual context staged: %s (type=%d, queue=%d)",
                                         chat_name, img_file.name, m.local_type, len(pending_image_ctx[chat_username]))
+                        if is_group and m.sender_name:
+                            media_label = "[发送了表情包]" if low32 == 47 else ("[发送了视频]" if low32 == 43 else "[发送了图片]")
+                            batch["raw_observer_msgs"].append((m.sender_name, media_label))
                         continue
 
                     if m.text:
@@ -567,6 +625,7 @@ def main():
                 incoming_texts = batch["texts"]
                 has_at_mention = batch["has_at"]
                 new_image_in_batch = batch["has_new_image"]
+                has_non_sticker_media = batch.get("has_non_sticker_media", False)
 
                 if not incoming_texts and not new_image_in_batch:
                     continue
@@ -591,6 +650,10 @@ def main():
                                 recent_bot_replies, proactive_state, send_lock,
                             )
                             fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
+                    continue
+
+                # 单独发送纯表情包（无文字、非图片/视频）时不主动单独回复，仅留在视觉队列中待后续引用
+                if not incoming_texts and not has_non_sticker_media:
                     continue
 
                 attached_imgs: List[Path] = []

@@ -406,3 +406,33 @@ def maybe_proactive_reply(chat_name: str) -> str:
     except Exception as e:
         logger.debug("[%s] Proactive check error: %s", chat_name, e)
         return ""
+
+
+def get_deepseek_balance() -> Optional[Dict]:
+    """查询 DeepSeek 账户当前余额（官方 /user/balance 接口）"""
+    if not LLM_API_KEY or "deepseek.com" not in (LLM_API_URL or ""):
+        return None
+    try:
+        resp = requests.get(
+            "https://api.deepseek.com/user/balance",
+            headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            logger.warning("DeepSeek balance query failed (%d): %s", resp.status_code, resp.text[:160])
+            return None
+        data = resp.json()
+        infos = data.get("balance_infos") or []
+        chosen = next((i for i in infos if i.get("currency") == "CNY"), infos[0] if infos else None)
+        if not chosen:
+            return None
+        return {
+            "is_available": bool(data.get("is_available", True)),
+            "currency": str(chosen.get("currency") or "CNY"),
+            "total_balance": float(chosen.get("total_balance") or 0.0),
+            "granted_balance": float(chosen.get("granted_balance") or 0.0),
+            "topped_up_balance": float(chosen.get("topped_up_balance") or 0.0),
+        }
+    except Exception as e:
+        logger.warning("DeepSeek balance check error: %s", e)
+        return None
