@@ -36,7 +36,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
 
 MAX_HISTORY_TURNS = 30
-SESSION_TIMEOUT_SECONDS = 1800
+MAX_HISTORY_IMAGE_TURNS = 4
 memory_pool: Dict[str, Dict] = {}
 
 TOOLS_SCHEMA = [
@@ -94,17 +94,53 @@ def clean_markdown_to_text(md_text: str) -> str:
     return t.strip()
 
 
+def _hydrate_history_from_db(chat_name: str, limit: int = 20) -> List[Dict]:
+    """冷启动或首次唤醒时，从本地 SQLite 恢复最近 N 条对话作为初始上下文（带时间戳防串台）"""
+    rows = memory_store.get_recent_messages(chat_name, limit=limit)
+    hydrated: List[Dict] = []
+    for role, sender, content, ts in rows:
+        if not content:
+            continue
+        ts_str = datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else ""
+        prefix = f"[{ts_str}] " if ts_str else ""
+        if role == "assistant":
+            if hydrated and hydrated[-1]["role"] == "user":
+                hydrated.append({"role": "assistant", "content": f"{prefix}{content}"})
+        else:
+            line = f"{prefix}【{sender}】: {content}" if (role == "observer" and sender and not content.startswith("【")) else f"{prefix}{content}"
+            if hydrated and hydrated[-1]["role"] == "user":
+                hydrated[-1]["content"] = f"{hydrated[-1]['content']}\n{line}"
+            else:
+                hydrated.append({"role": "user", "content": line})
+    return hydrated
+
+
+def _trim_history_images(history: List[Dict], max_image_turns: int = MAX_HISTORY_IMAGE_TURNS):
+    """滑窗只保留最近 max_image_turns 轮的原图像素，更早的轮次自动降级为纯文本占位，兼顾连贯性与额度"""
+    img_turn_indices = [
+        i for i, m in enumerate(history)
+        if m.get("role") == "user" and isinstance(m.get("content"), list)
+        and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+    ]
+    if len(img_turn_indices) <= max_image_turns:
+        return
+    for idx in img_turn_indices[:-max_image_turns]:
+        parts = history[idx]["content"]
+        texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text" and p.get("text")]
+        img_cnt = sum(1 for p in parts if isinstance(p, dict) and p.get("type") == "image_url")
+        tag = f"[历史图片 x{img_cnt}]" if img_cnt > 1 else "[历史图片]"
+        history[idx]["content"] = f"{tag} {' '.join(texts)}".strip()
+
+
 def get_or_create_session(chat_name: str) -> List[Dict]:
     now = time.time()
-    if chat_name in memory_pool:
-        session_data = memory_pool[chat_name]
-        if now - session_data["last_time"] > SESSION_TIMEOUT_SECONDS:
-            logger.info("Session '%s' expired (>30m inactive), resetting short-term buffer", chat_name)
-            memory_pool[chat_name] = {"history": [], "last_time": now}
-        else:
-            session_data["last_time"] = now
+    if chat_name not in memory_pool:
+        memory_pool[chat_name] = {
+            "history": _hydrate_history_from_db(chat_name, limit=20),
+            "last_time": now,
+        }
     else:
-        memory_pool[chat_name] = {"history": [], "last_time": now}
+        memory_pool[chat_name]["last_time"] = now
     return memory_pool[chat_name]["history"]
 
 
@@ -311,9 +347,10 @@ def call_llm(
             memory_store.append_message(chat_name, "assistant", clean_reply)
             memory_store.maybe_summarize_async(chat_name, _summarize_history)
 
-            # 短期滑窗中对纯文本留存，避免旧图 base64 撑爆后续上下文
-            history.append({"role": "user", "content": text_for_log})
+            # 短期滑窗原生保留最近几轮图片/视频预览（超出上限的旧图自动降级为纯文本占位）
+            history.append({"role": "user", "content": final_user_msg})
             history.append({"role": "assistant", "content": clean_reply})
+            _trim_history_images(history)
             if len(history) > MAX_HISTORY_TURNS * 2:
                 memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
 
