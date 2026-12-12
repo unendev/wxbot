@@ -151,6 +151,7 @@ class WeChatDBReader:
         self.keys: Dict[str, str] = {}
         self.contacts: Dict[str, str] = {}          # username -> display_name (remark or nick_name)
         self.contact_aliases: Dict[str, Tuple[str, str]] = {}  # username -> (remark, nick_name)
+        self.chatroom_auto_titles: Dict[str, List[str]] = {}   # unnamed @chatroom -> member-joined title candidates
         self._file_sigs: Dict[str, Tuple[int, int, int, int]] = {}
         self._contact_sig: Optional[Tuple[int, int, int, int]] = None
         self._table_to_chat: Dict[str, str] = {}    # Msg_<md5> -> username
@@ -328,6 +329,43 @@ class WeChatDBReader:
                         self.contacts[username] = display
                         self.contact_aliases[username] = (r_str, n_str)
                     self._table_to_chat[f"Msg_{hashlib.md5(username.encode('utf-8')).hexdigest()}"] = username
+
+            # 未命名群聊兜底：从 chat_room.ext_buffer 提取成员顺序并拼出桌面端自动群名（如 "A、B、C"）
+            try:
+                cr_rows = conn.execute("SELECT username, ext_buffer FROM chat_room").fetchall()
+                for cr_user, ext_buf in cr_rows:
+                    if not cr_user or not ext_buf:
+                        continue
+                    raw_bytes = bytes(ext_buf) if isinstance(ext_buf, (bytes, bytearray, memoryview)) else b""
+                    if not raw_bytes:
+                        continue
+                    seen_m = set()
+                    member_names_no_self: List[str] = []
+                    member_names_all: List[str] = []
+                    for m_bytes in re.findall(rb"wxid_[A-Za-z0-9_-]{6,}", raw_bytes):
+                        m_wxid = m_bytes.decode("ascii", errors="ignore")
+                        if not m_wxid or m_wxid in seen_m:
+                            continue
+                        seen_m.add(m_wxid)
+                        m_disp = self.contacts.get(m_wxid)
+                        if not m_disp or m_disp == m_wxid:
+                            continue
+                        member_names_all.append(m_disp)
+                        if m_wxid != self.self_wxid:
+                            member_names_no_self.append(m_disp)
+                    cands: List[str] = []
+                    if member_names_no_self:
+                        cands.append("、".join(member_names_no_self))
+                    if member_names_all:
+                        joined_all = "、".join(member_names_all)
+                        if joined_all not in cands:
+                            cands.append(joined_all)
+                    if cands:
+                        self.chatroom_auto_titles[cr_user] = cands
+                        if self.contacts.get(cr_user, cr_user) == cr_user:
+                            self.contacts[cr_user] = cands[0]
+            except Exception as e:
+                logger.debug("chat_room auto-title resolution skipped: %s", e)
 
             self._contact_sig = sig
             logger.debug("Refreshed %d contacts from contact.db", len(self.contacts))
@@ -791,10 +829,10 @@ class WeChatDBReader:
             return None
 
     def get_chat_match_names(self, chat_username: str) -> List[str]:
-        """返回该会话可能出现在独立微信窗口标题中的名称候选（备注、昵称）"""
+        """返回该会话可能出现在独立微信窗口标题中的名称候选（备注、昵称、未命名群成员拼接名）"""
         names = []
         r, n = self.contact_aliases.get(chat_username, ("", ""))
-        for candidate in (r, n, self.contacts.get(chat_username, "")):
+        for candidate in (r, n, self.contacts.get(chat_username, ""), *self.chatroom_auto_titles.get(chat_username, [])):
             if candidate and candidate not in names:
                 names.append(candidate)
         return names

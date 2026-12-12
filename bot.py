@@ -238,6 +238,20 @@ def find_chat_hwnd(candidate_names: List[str]) -> Optional[Tuple[int, str]]:
         stripped = re.sub(r"\s*\(\d+\)$", "", name).strip()
         if stripped in windows:
             return windows[stripped], stripped
+    # 兜底：若未命名群成员较多导致窗口标题被微信截断（如 "A、B、C..."），按成员集合前缀/子集匹配
+    for name in candidate_names:
+        if "、" not in name:
+            continue
+        cand_parts = set(p.strip() for p in name.split("、") if p.strip())
+        if len(cand_parts) < 2:
+            continue
+        for win_title, hwnd in windows.items():
+            if "、" not in win_title:
+                continue
+            clean_win = re.sub(r"\.\.\.$|…$", "", win_title).strip()
+            win_parts = [p.strip() for p in clean_win.split("、") if p.strip()]
+            if len(win_parts) >= 2 and set(win_parts).issubset(cand_parts):
+                return hwnd, win_title
     return None
 
 
