@@ -797,10 +797,17 @@ class WeChatDBReader:
 
     def _resolve_dat_image(self, msg: InboundMessage) -> Optional[Path]:
         dat_path = None
-        for _ in range(4):
-            dat_path = self._find_dat_for_message(msg)
-            if dat_path:
-                break
+        for _ in range(6):
+            cand = self._find_dat_for_message(msg)
+            if cand:
+                dat_path = cand
+                if not cand.stem.endswith("_t"):
+                    break
+                # 若先命中 _t.dat 缩略图，短暂等待原图 .dat 落盘（最多 ~1.5s）
+                full_cand = cand.with_name(f"{cand.stem[:-2]}.dat")
+                if full_cand.exists() and full_cand.stat().st_size > 64:
+                    dat_path = full_cand
+                    break
             time.sleep(0.35)
         if not dat_path:
             logger.warning("[%s] No .dat image file found for msg local_id=%d", msg.chat_name, msg.local_id)
