@@ -404,7 +404,7 @@ def strip_bot_mentions(text: str) -> str:
 DEBOUNCE_TEXT_SECONDS = 1.2   # 普通纯文字极速防抖（总延迟 ~3s）
 DEBOUNCE_MEDIA_SECONDS = 2.8  # 发图或疑似等图提问时多等 2.8s，确保“前后文字 + 图片”打包成同一轮
 
-_VISUAL_CUE_RE = re.compile(r"(图|壁纸|截图|照片|表情|看看|这是啥|什么内容|怎么样|怎么看)")
+_VISUAL_CUE_RE = re.compile(r"(图|壁纸|截图|照片|表情|视频|画面|看看|这是啥|什么内容|怎么样|怎么看|刚才|那张|上面|里面|左下|右下|左上|右上)")
 
 PROACTIVE_ENABLED = os.getenv("PROACTIVE_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 PROACTIVE_COOLDOWN_SEC = int(os.getenv("PROACTIVE_COOLDOWN_SEC", "900"))  # 同群至少间隔 15 分钟才允许主动冒泡
@@ -529,6 +529,7 @@ def main():
 
     recent_bot_replies: Dict[str, deque] = defaultdict(lambda: deque(maxlen=20))
     pending_image_ctx: Dict[str, deque] = defaultdict(lambda: deque(maxlen=5))
+    recent_visual_archive: Dict[str, Tuple[List[Path], float]] = {}
     pending_batches: Dict[str, Dict] = {}
     proactive_state: Dict[str, Dict] = {}
     sticky_until: Dict[str, float] = {}
@@ -659,11 +660,20 @@ def main():
                 attached_imgs: List[Path] = []
                 if chat_username in pending_image_ctx and pending_image_ctx[chat_username]:
                     for img_path, img_ts in list(pending_image_ctx[chat_username]):
-                        if (now - img_ts) <= 180.0 and img_path.exists():
+                        if (now - img_ts) <= 900.0 and img_path.exists():
                             attached_imgs.append(img_path)
                     pending_image_ctx[chat_username].clear()
 
                 question_text = "\n".join(incoming_texts) if incoming_texts else ""
+                if attached_imgs:
+                    recent_visual_archive[chat_username] = (list(attached_imgs), now)
+                elif question_text and _VISUAL_CUE_RE.search(question_text):
+                    archived = recent_visual_archive.get(chat_username)
+                    if archived and (now - archived[1]) <= 1800.0:
+                        recalled = [p for p in archived[0] if p.exists()]
+                        if recalled:
+                            attached_imgs.extend(recalled)
+                            logger.info("[%s] Recalled %d recent visual(s) for follow-up query", chat_name, len(recalled))
                 sticky_followup = is_group and (not has_at_mention) and in_sticky
                 query_kind = "Group-Sticky" if sticky_followup else ("Group-Mention" if is_group else "Private")
                 logger.info(
