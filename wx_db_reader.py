@@ -505,8 +505,8 @@ class WeChatDBReader:
         low32 = local_type & 0xFFFFFFFF
         high32 = (local_type >> 32) & 0xFFFFFFFF
 
-        # 过滤系统通知(10000)、语音(34)、视频(43)、通话(50)等，保留文本(1)、图片(3)、表情包(47)、卡片/引用(49)
-        if low32 not in (1, 3, 47, 49):
+        # 过滤系统通知(10000)、语音(34)、通话(50)等，保留文本(1)、图片(3)、视频(43)、表情包(47)、卡片/引用(49)
+        if low32 not in (1, 3, 43, 47, 49):
             return None
 
         content_str = _decompress_value(raw_content)
@@ -526,7 +526,7 @@ class WeChatDBReader:
 
         if low32 == 1:
             text = body.strip()
-        elif low32 in (3, 47):
+        elif low32 in (3, 43, 47):
             is_image = True
             raw_content_xml = body
         elif low32 == 49:
@@ -607,14 +607,92 @@ class WeChatDBReader:
         return all_dats[0]
 
     def resolve_message_image(self, msg: InboundMessage) -> Optional[Path]:
-        """静默提取图片 (.dat 解密) 或表情包 (cdnurl 下载转首帧 JPEG)"""
+        """静默提取图片 (.dat 解密)、视频 (mp4 抽帧拼接 / 封面兜底) 或表情包 (cdnurl 首帧)"""
         self.cleanup_image_cache()
         low32 = msg.local_type & 0xFFFFFFFF
 
         if low32 == 47:
             return self._resolve_sticker(msg)
+        if low32 == 43:
+            return self._resolve_video_preview(msg)
         if low32 == 3:
             return self._resolve_dat_image(msg)
+        return None
+
+    def _resolve_video_preview(self, msg: InboundMessage) -> Optional[Path]:
+        """优先对已下载的 .mp4 均匀抽取 4 帧拼成 2x2 宫格；未下载时自动兜底读取 _thumb.jpg 封面"""
+        if not self.account_dir:
+            return None
+        ym = datetime.fromtimestamp(msg.create_time or time.time()).strftime("%Y-%m")
+        vid_dir = self.account_dir / "msg" / "video" / ym
+        if not vid_dir.exists():
+            return None
+
+        target_ts = msg.create_time or time.time()
+        mp4_path = None
+        thumb_path = None
+
+        # 先按 md5 查找，再按时间戳窗口兜底
+        m_md5 = re.search(r'\bmd5="([0-9a-fA-F]{32})"', msg.raw_content_xml or "")
+        if m_md5:
+            md5_hex = m_md5.group(1).lower()
+            cand_mp4 = vid_dir / f"{md5_hex}.mp4"
+            cand_thm = vid_dir / f"{md5_hex}_thumb.jpg"
+            if cand_mp4.exists() and cand_mp4.stat().st_size > 1024:
+                mp4_path = cand_mp4
+            if cand_thm.exists() and cand_thm.stat().st_size > 256:
+                thumb_path = cand_thm
+
+        if not mp4_path:
+            mp4s = [p for p in vid_dir.glob("*.mp4") if abs(p.stat().st_mtime - target_ts) <= 45 and p.stat().st_size > 1024]
+            if mp4s:
+                mp4s.sort(key=lambda p: abs(p.stat().st_mtime - target_ts))
+                mp4_path = mp4s[0]
+
+        if not thumb_path:
+            thumbs = [p for p in vid_dir.glob("*_thumb.jpg") if abs(p.stat().st_mtime - target_ts) <= 45 and p.stat().st_size > 256]
+            if thumbs:
+                thumbs.sort(key=lambda p: abs(p.stat().st_mtime - target_ts))
+                thumb_path = thumbs[0]
+
+        out_path = self._img_cache_dir / f"vid_{msg.local_id}_{int(target_ts)}.jpg"
+
+        if mp4_path:
+            try:
+                import subprocess
+                md = self._ensure_media_downloader()
+                exe = md._ffmpeg_exe()
+                if exe:
+                    with tempfile.TemporaryDirectory(prefix="wxvid_") as td:
+                        # 抽取最多 4 帧并拼成 2x2 宫格图（tile=2x2），单边缩放控制带宽
+                        vf = "select='not(mod(n,max(1,floor(n/4))))',scale=640:-2,tile=2x2"
+                        # 更稳做法：直接用 fps 抽取约 4 帧后用 Pillow 拼接
+                        subprocess.run(
+                            [exe, "-y", "-v", "error", "-i", str(mp4_path), "-vf", "fps=1,scale=640:-2", "-frames:v", "4", str(Path(td) / "v_%02d.jpg")],
+                            capture_output=True, timeout=20,
+                        )
+                        frames = sorted(Path(td).glob("v_*.jpg"))
+                        if frames:
+                            imgs = [Image.open(fp).convert("RGB") for fp in frames[:4]]
+                            w, h = imgs[0].size
+                            cols = 2 if len(imgs) > 1 else 1
+                            rows = (len(imgs) + 1) // 2
+                            grid = Image.new("RGB", (w * cols, h * rows), (0, 0, 0))
+                            for i, im in enumerate(imgs):
+                                grid.paste(im.resize((w, h)), ((i % cols) * w, (i // cols) * h))
+                                im.close()
+                            grid.save(out_path, format="JPEG", quality=90)
+                            if out_path.exists():
+                                logger.info("[%s] Video keyframes grid ready: %s (%d frames)", msg.chat_name, out_path.name, len(imgs))
+                                return out_path
+            except Exception as e:
+                logger.warning("[%s] Video keyframe extraction failed (%s), falling back to thumb", msg.chat_name, e)
+
+        if thumb_path:
+            try:
+                return self._save_image_bytes_as_jpeg(thumb_path.read_bytes(), out_path)
+            except Exception as e:
+                logger.warning("[%s] Video thumb read failed: %s", msg.chat_name, e)
         return None
 
     def _resolve_sticker(self, msg: InboundMessage) -> Optional[Path]:

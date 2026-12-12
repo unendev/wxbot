@@ -244,25 +244,36 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
     return ""
 
 
-def call_llm(chat_name: str, user_prompt: str, image_path: Optional[Path] = None, sticky_followup: bool = False) -> str:
+def call_llm(
+    chat_name: str,
+    user_prompt: str,
+    image_path: Optional[Path] = None,
+    image_paths: Optional[List[Path]] = None,
+    sticky_followup: bool = False,
+) -> str:
     history = get_or_create_session(chat_name)
+    all_images: List[Path] = []
+    if image_paths:
+        all_images.extend([p for p in image_paths if p and p.exists()])
+    elif image_path and image_path.exists():
+        all_images.append(image_path)
 
     if LLM_API_URL:
         user_content = []
-        if image_path and image_path.exists():
+        for idx, img_p in enumerate(all_images, 1):
             try:
-                with open(image_path, "rb") as f:
+                with open(img_p, "rb") as f:
                     b64 = base64.b64encode(f.read()).decode("utf-8")
                 user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
             except Exception as e:
-                logger.warning("[%s] Failed to encode image: %s", chat_name, e)
+                logger.warning("[%s] Failed to encode image #%d (%s): %s", chat_name, idx, img_p.name, e)
 
         if user_prompt:
             user_content.append({"type": "text", "text": user_prompt})
         if not user_content:
             return ""
 
-        final_user_msg = user_prompt if (len(user_content) == 1 and not image_path) else user_content
+        final_user_msg = user_prompt if (len(user_content) == 1 and not all_images) else user_content
         sys_msg = _build_system_prompt(chat_name)
         if sticky_followup:
             sys_msg = {
@@ -291,9 +302,10 @@ def call_llm(chat_name: str, user_prompt: str, image_path: Optional[Path] = None
             clean_reply = clean_markdown_to_text(raw_text)
 
             # 写入短期滑窗与本地 SQLite 长期记忆
-            text_for_log = user_prompt if user_prompt else "[发送了一张图片]"
-            if image_path and user_prompt:
-                text_for_log = f"[附带图片] {user_prompt}"
+            img_tag = f"[附带 {len(all_images)} 张图片]" if len(all_images) > 1 else "[附带图片]"
+            text_for_log = user_prompt if user_prompt else (f"[发送了 {len(all_images)} 张图片]" if len(all_images) > 1 else "[发送了一张图片]")
+            if all_images and user_prompt:
+                text_for_log = f"{img_tag} {user_prompt}"
             memory_store.append_message(chat_name, "user", text_for_log)
             memory_store.append_message(chat_name, "assistant", clean_reply)
             memory_store.maybe_summarize_async(chat_name, _summarize_history)

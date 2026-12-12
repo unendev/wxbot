@@ -400,13 +400,13 @@ def _dispatch_reply_task(
     sticky_followup: bool,
     candidate_names: List[str],
     question_text: str,
-    attached_img: Optional[Path],
+    attached_imgs: List[Path],
     recent_bot_replies: Dict[str, deque],
     proactive_state: Dict[str, Dict],
     sticky_until: Dict[str, float],
     send_lock,
 ):
-    reply = call_llm(chat_name, question_text, image_path=attached_img, sticky_followup=sticky_followup)
+    reply = call_llm(chat_name, question_text, image_paths=attached_imgs, sticky_followup=sticky_followup)
     if not reply:
         if sticky_followup:
             sticky_until.pop(chat_username, None)
@@ -469,7 +469,7 @@ def main():
     logger.info("Currently open standalone chat windows: %s", sorted(set(open_wins.keys())))
 
     recent_bot_replies: Dict[str, deque] = defaultdict(lambda: deque(maxlen=20))
-    pending_image_ctx: Dict[str, Tuple[Path, float]] = {}
+    pending_image_ctx: Dict[str, deque] = defaultdict(lambda: deque(maxlen=5))
     pending_batches: Dict[str, Dict] = {}
     proactive_state: Dict[str, Dict] = {}
     sticky_until: Dict[str, float] = {}
@@ -527,9 +527,10 @@ def main():
                     if m.is_image:
                         img_file = reader.resolve_message_image(m)
                         if img_file:
-                            pending_image_ctx[chat_username] = (img_file, now)
+                            pending_image_ctx[chat_username].append((img_file, now))
                             batch["has_new_image"] = True
-                            logger.info("[%s] Visual context staged: %s (type=%d)", chat_name, img_file.name, m.local_type)
+                            logger.info("[%s] Visual context staged: %s (type=%d, queue=%d)",
+                                        chat_name, img_file.name, m.local_type, len(pending_image_ctx[chat_username]))
                         continue
 
                     if m.text:
@@ -578,22 +579,22 @@ def main():
                             fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
                     continue
 
-                attached_img: Optional[Path] = None
-                if chat_username in pending_image_ctx:
-                    img_path, img_ts = pending_image_ctx[chat_username]
-                    if (now - img_ts) <= 180.0 and img_path.exists():
-                        attached_img = img_path
-                    pending_image_ctx.pop(chat_username, None)
+                attached_imgs: List[Path] = []
+                if chat_username in pending_image_ctx and pending_image_ctx[chat_username]:
+                    for img_path, img_ts in list(pending_image_ctx[chat_username]):
+                        if (now - img_ts) <= 180.0 and img_path.exists():
+                            attached_imgs.append(img_path)
+                    pending_image_ctx[chat_username].clear()
 
                 question_text = "\n".join(incoming_texts) if incoming_texts else ""
                 sticky_followup = is_group and (not has_at_mention) and in_sticky
                 query_kind = "Group-Sticky" if sticky_followup else ("Group-Mention" if is_group else "Private")
                 logger.info(
-                    "[%s] Inbound query (Type: %s, Text: '%s', Image: %s)",
+                    "[%s] Inbound query (Type: %s, Text: '%s', Images: %s)",
                     chat_name,
                     query_kind,
                     question_text[:120] if question_text else "<Pure-Image>",
-                    attached_img.name if attached_img else "None",
+                    [p.name for p in attached_imgs] if attached_imgs else "None",
                 )
 
                 if not find_chat_hwnd(candidate_names):
@@ -608,7 +609,7 @@ def main():
                 fut = executor.submit(
                     _dispatch_reply_task,
                     chat_username, chat_name, is_group, sticky_followup, candidate_names,
-                    question_text, attached_img,
+                    question_text, attached_imgs,
                     recent_bot_replies, proactive_state, sticky_until, send_lock,
                 )
                 fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
