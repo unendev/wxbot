@@ -12,11 +12,13 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -39,6 +41,11 @@ GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googl
 GEMINI_8300_URL = os.getenv("GEMINI_8300_URL", "http://192.168.50.193:8300/v1/chat/completions").strip()
 GEMINI_8300_API_KEY = os.getenv("GEMINI_8300_API_KEY", "sk-geminixxxxx").strip()
 GEMINI_8300_MODEL = os.getenv("GEMINI_8300_MODEL", "gemini-4-neon").strip()
+GEMINI_8300_PRIMARY = os.getenv("GEMINI_8300_PRIMARY", "true").strip().lower() in ("1", "true", "yes", "on")
+GEMINI_8300_PROXY_PORT = int(os.getenv("GEMINI_8300_PROXY_PORT", "7897"))
+
+_8300_state = {"healthy_until": 0.0, "cooldown_until": 0.0}
+_8300_lock = threading.Lock()
 
 MAX_HISTORY_TURNS = 30
 MAX_HISTORY_IMAGE_TURNS = 4
@@ -110,12 +117,13 @@ def clean_markdown_to_text(md_text: str) -> str:
     t = re.sub(r"^\s*[-*_]{3,}\s*$", "", t, flags=re.MULTILINE)
     t = re.sub(r"!\[(.*?)\]\(.*?\)", r"\1", t)
     t = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", t)
+    t = re.sub(r"^(?:\[\d{1,2}(?:-\d{1,2}\s+)?\d{1,2}:\d{2}\]\s*)+", "", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
 
 def _hydrate_history_from_db(chat_name: str, limit: int = 20) -> List[Dict]:
-    """冷启动或首次唤醒时，从本地 SQLite 恢复最近 N 条对话作为初始上下文（带时间戳防串台）"""
+    """冷启动或首次唤醒时，从本地 SQLite 恢复最近 N 条对话作为初始上下文（仅给 user 标时间戳防模仿）"""
     rows = memory_store.get_recent_messages(chat_name, limit=limit)
     hydrated: List[Dict] = []
     for role, sender, content, ts in rows:
@@ -125,7 +133,7 @@ def _hydrate_history_from_db(chat_name: str, limit: int = 20) -> List[Dict]:
         prefix = f"[{ts_str}] " if ts_str else ""
         if role == "assistant":
             if hydrated and hydrated[-1]["role"] == "user":
-                hydrated.append({"role": "assistant", "content": f"{prefix}{content}"})
+                hydrated.append({"role": "assistant", "content": content})
         else:
             line = f"{prefix}【{sender}】: {content}" if (role == "observer" and sender and not content.startswith("【")) else f"{prefix}{content}"
             if hydrated and hydrated[-1]["role"] == "user":
@@ -321,22 +329,84 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     }
 
 
-def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7, image_paths: Optional[List[Path]] = None) -> str:
-    headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
+def _mark_8300_unhealthy(reason: str = ""):
+    with _8300_lock:
+        _8300_state["healthy_until"] = 0.0
+        _8300_state["cooldown_until"] = time.time() + 120.0
+    if reason:
+        logger.warning("8300 marked unhealthy for 120s (%s), falling back to DeepSeek", reason)
+
+
+def _is_8300_available() -> bool:
+    if not GEMINI_8300_URL:
+        return False
+    now = time.time()
+    with _8300_lock:
+        if now < _8300_state["cooldown_until"]:
+            return False
+        if now < _8300_state["healthy_until"]:
+            return True
+
+    parsed = urlparse(GEMINI_8300_URL)
+    host = parsed.hostname
+    port = parsed.port or 8300
+    if not host:
+        return False
+
+    if GEMINI_8300_PROXY_PORT > 0:
+        try:
+            with socket.create_connection((host, GEMINI_8300_PROXY_PORT), timeout=0.6):
+                pass
+        except Exception as e:
+            _mark_8300_unhealthy(f"proxy {host}:{GEMINI_8300_PROXY_PORT} unreachable: {e}")
+            return False
+
+    try:
+        health_url = f"{parsed.scheme}://{host}:{port}/health"
+        r = requests.get(health_url, timeout=(0.8, 1.0))
+        if r.status_code != 200:
+            _mark_8300_unhealthy(f"/health HTTP {r.status_code}")
+            return False
+        info = r.json()
+        pool = info.get("accountPool") or {}
+        if isinstance(pool, dict) and "available" in pool and int(pool.get("available") or 0) <= 0:
+            _mark_8300_unhealthy("no available accounts in 8300 pool")
+            return False
+    except Exception as e:
+        _mark_8300_unhealthy(f"/health check failed: {e}")
+        return False
+
+    with _8300_lock:
+        _8300_state["healthy_until"] = time.time() + 15.0
+    return True
+
+
+def _post_chat_endpoint(
+    chat_name: str,
+    api_url: str,
+    api_key: str,
+    model_name: str,
+    messages: List[Dict],
+    tools_schema: List[Dict],
+    temperature: float = 0.7,
+    image_paths: Optional[List[Path]] = None,
+    req_timeout=(3.0, 35),
+) -> Optional[str]:
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     working_msgs = list(messages)
 
     for step in range(4):
         payload = {
-            "model": LLM_MODEL,
+            "model": model_name,
             "messages": working_msgs,
             "temperature": temperature,
         }
-        if step < 3:
-            payload["tools"] = TOOLS_SCHEMA
-        resp = requests.post(LLM_API_URL, headers=headers, json=payload, timeout=35)
+        if step < 3 and tools_schema:
+            payload["tools"] = tools_schema
+        resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
         if resp.status_code != 200:
-            logger.error("[%s] LLM API returned HTTP %d: %s", chat_name, resp.status_code, resp.text[:300])
-            return f"【服务异常】大模型返回 HTTP {resp.status_code}"
+            logger.error("[%s] LLM API (%s) returned HTTP %d: %s", chat_name, model_name, resp.status_code, resp.text[:300])
+            return None
 
         msg_obj = resp.json()["choices"][0]["message"]
         tool_calls = msg_obj.get("tool_calls") or []
@@ -364,8 +434,45 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
                 "tool_call_id": tc.get("id", ""),
                 "content": result_str[:3500],
             })
+    return None
 
-    return ""
+
+def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7, image_paths: Optional[List[Path]] = None) -> str:
+    if GEMINI_8300_PRIMARY and _is_8300_available():
+        std_tools = [t for t in TOOLS_SCHEMA if t.get("type") == "function" and (t.get("function") or {}).get("name") != "ask_gemini_8300"]
+        try:
+            ans = _post_chat_endpoint(
+                chat_name=chat_name,
+                api_url=GEMINI_8300_URL,
+                api_key=GEMINI_8300_API_KEY,
+                model_name=GEMINI_8300_MODEL,
+                messages=messages,
+                tools_schema=std_tools,
+                temperature=temperature,
+                image_paths=image_paths,
+                req_timeout=(2.5, 22),
+            )
+            if ans:
+                logger.info("[%s] Answered via Gemini-8300 (%s)", chat_name, GEMINI_8300_MODEL)
+                return ans
+            _mark_8300_unhealthy("empty or error response")
+        except Exception as e:
+            _mark_8300_unhealthy(str(e))
+
+    ans = _post_chat_endpoint(
+        chat_name=chat_name,
+        api_url=LLM_API_URL,
+        api_key=LLM_API_KEY,
+        model_name=LLM_MODEL,
+        messages=messages,
+        tools_schema=TOOLS_SCHEMA,
+        temperature=temperature,
+        image_paths=image_paths,
+        req_timeout=35,
+    )
+    if ans is not None:
+        return ans
+    return "【服务异常】大模型返回异常，请稍后再试"
 
 
 def call_llm(

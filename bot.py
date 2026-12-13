@@ -347,8 +347,8 @@ def _paste_and_send_once(hwnd: int, chat_name: str, chunk: str) -> bool:
     return True
 
 
-def send_text_reply_to_hwnd(hwnd: int, chat_name: str, reply_text: str) -> bool:
-    """DPI 自适应底部输入框点击 + 人类极限节奏分段发送（短句 ~3s，长文自动拆条平滑发送）"""
+def send_text_reply_to_hwnd(hwnd: int, chat_name: str, reply_text: str, llm_elapsed: float = 0.0) -> bool:
+    """DPI 自适应底部输入框点击 + 人类极限节奏分段发送（自动扣减大模型已耗时，避免双重等待）"""
     try:
         chunks = _split_long_reply(reply_text, max_chunk=160)
         if not chunks:
@@ -364,6 +364,7 @@ def send_text_reply_to_hwnd(hwnd: int, chat_name: str, reply_text: str) -> bool:
                     delay = random.uniform(0.35, 0.70) + night_extra
                 else:
                     delay = min(0.5 + (n_chars - 30) * random.uniform(0.045, 0.065), 8.5) + night_extra
+                delay = max(0.35, delay - max(0.0, llm_elapsed))
             else:
                 delay = min(1.5 + n_chars * random.uniform(0.030, 0.045), 6.5)
 
@@ -432,7 +433,9 @@ def _dispatch_reply_task(
     known_chat_hwnds: Dict[str, int],
     send_lock,
 ):
+    t_llm0 = time.time()
     reply = call_llm(chat_name, question_text, image_paths=attached_imgs, sticky_followup=sticky_followup)
+    llm_elapsed = time.time() - t_llm0
     if not reply:
         if sticky_followup:
             sticky_until.pop(chat_username, None)
@@ -449,7 +452,7 @@ def _dispatch_reply_task(
             return
         target_hwnd, matched_title = refreshed
         known_chat_hwnds[chat_username] = target_hwnd
-        if send_text_reply_to_hwnd(target_hwnd, matched_title, reply):
+        if send_text_reply_to_hwnd(target_hwnd, matched_title, reply, llm_elapsed=llm_elapsed):
             recent_bot_replies[chat_username].append(reply)
             now_done = time.time()
             st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
@@ -469,7 +472,9 @@ def _proactive_task(
     known_chat_hwnds: Dict[str, int],
     send_lock,
 ):
+    t_llm0 = time.time()
     reply = maybe_proactive_reply(chat_name)
+    llm_elapsed = time.time() - t_llm0
     if not reply:
         return
     with send_lock:
@@ -478,7 +483,7 @@ def _proactive_task(
             return
         target_hwnd, matched_title = refreshed
         known_chat_hwnds[chat_username] = target_hwnd
-        if send_text_reply_to_hwnd(target_hwnd, matched_title, reply):
+        if send_text_reply_to_hwnd(target_hwnd, matched_title, reply, llm_elapsed=llm_elapsed):
             recent_bot_replies[chat_username].append(reply)
             now_done = time.time()
             st = proactive_state.setdefault(chat_username, {"last_ts": now_done, "msg_count": 0})
