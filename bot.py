@@ -234,7 +234,7 @@ def scan_standalone_chat_windows() -> Dict[str, int]:
     return windows
 
 
-def find_chat_hwnd(candidate_names: List[str]) -> Optional[Tuple[int, str]]:
+def find_chat_hwnd(candidate_names: List[str], fallback_hwnd: Optional[int] = None) -> Optional[Tuple[int, str]]:
     windows = scan_standalone_chat_windows()
     for name in candidate_names:
         if not name:
@@ -244,7 +244,7 @@ def find_chat_hwnd(candidate_names: List[str]) -> Optional[Tuple[int, str]]:
         stripped = re.sub(r"\s*\(\d+\)$", "", name).strip()
         if stripped in windows:
             return windows[stripped], stripped
-    # 兜底：若未命名群成员较多导致窗口标题被微信截断（如 "A、B、C..."），按成员集合前缀/子集匹配
+    # 兜底1：若未命名群成员较多导致窗口标题被微信截断（如 "A、B、C..."），按成员集合前缀/子集匹配
     for name in candidate_names:
         if "、" not in name:
             continue
@@ -257,6 +257,11 @@ def find_chat_hwnd(candidate_names: List[str]) -> Optional[Tuple[int, str]]:
             clean_win = re.sub(r"\.\.\.$|…$", "", win_title).strip()
             win_parts = [p.strip() for p in clean_win.split("、") if p.strip()]
             if len(win_parts) >= 2 and set(win_parts).issubset(cand_parts):
+                return hwnd, win_title
+    # 兜底2：微信桌面端改群名后已打开的独立窗口标题不会立即刷新，直接复用之前绑定的有效 HWND
+    if fallback_hwnd:
+        for win_title, hwnd in windows.items():
+            if hwnd == fallback_hwnd:
                 return hwnd, win_title
     return None
 
@@ -424,6 +429,7 @@ def _dispatch_reply_task(
     recent_bot_replies: Dict[str, deque],
     proactive_state: Dict[str, Dict],
     sticky_until: Dict[str, float],
+    known_chat_hwnds: Dict[str, int],
     send_lock,
 ):
     reply = call_llm(chat_name, question_text, image_paths=attached_imgs, sticky_followup=sticky_followup)
@@ -437,11 +443,12 @@ def _dispatch_reply_task(
         return
 
     with send_lock:
-        refreshed = find_chat_hwnd(candidate_names)
+        refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
         if not refreshed:
             logger.warning("[%s] Target window closed before reply dispatch", chat_name)
             return
         target_hwnd, matched_title = refreshed
+        known_chat_hwnds[chat_username] = target_hwnd
         if send_text_reply_to_hwnd(target_hwnd, matched_title, reply):
             recent_bot_replies[chat_username].append(reply)
             now_done = time.time()
@@ -459,16 +466,18 @@ def _proactive_task(
     recent_bot_replies: Dict[str, deque],
     proactive_state: Dict[str, Dict],
     sticky_until: Dict[str, float],
+    known_chat_hwnds: Dict[str, int],
     send_lock,
 ):
     reply = maybe_proactive_reply(chat_name)
     if not reply:
         return
     with send_lock:
-        refreshed = find_chat_hwnd(candidate_names)
+        refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
         if not refreshed:
             return
         target_hwnd, matched_title = refreshed
+        known_chat_hwnds[chat_username] = target_hwnd
         if send_text_reply_to_hwnd(target_hwnd, matched_title, reply):
             recent_bot_replies[chat_username].append(reply)
             now_done = time.time()
@@ -542,6 +551,7 @@ def main():
     pending_batches: Dict[str, Dict] = {}
     proactive_state: Dict[str, Dict] = {}
     sticky_until: Dict[str, float] = {}
+    known_chat_hwnds: Dict[str, int] = {}
     in_flight_chats = set()
 
     import threading
@@ -647,7 +657,7 @@ def main():
                     for s_name, s_txt in batch["raw_observer_msgs"]:
                         record_observer_message(chat_name, s_name, s_txt)
 
-                    if PROACTIVE_ENABLED and batch["raw_observer_msgs"] and find_chat_hwnd(candidate_names):
+                    if PROACTIVE_ENABLED and batch["raw_observer_msgs"] and find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username)):
                         st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
                         st["msg_count"] += len(batch["raw_observer_msgs"])
                         if st["msg_count"] >= PROACTIVE_MIN_MSGS and (now - st["last_ts"]) >= PROACTIVE_COOLDOWN_SEC:
@@ -657,7 +667,7 @@ def main():
                             fut = executor.submit(
                                 _proactive_task,
                                 chat_username, chat_name, candidate_names,
-                                recent_bot_replies, proactive_state, sticky_until, send_lock,
+                                recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
                             )
                             fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
                     continue
@@ -693,20 +703,22 @@ def main():
                     [p.name for p in attached_imgs] if attached_imgs else "None",
                 )
 
-                if not find_chat_hwnd(candidate_names):
+                matched_win = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
+                if not matched_win:
                     logger.warning(
                         "[%s] No open standalone window matched %s (currently open: %s). "
                         "Please pop out this chat window on desktop to enable replies.",
                         chat_name, candidate_names, sorted(set(scan_standalone_chat_windows().keys()))
                     )
                     continue
+                known_chat_hwnds[chat_username] = matched_win[0]
 
                 in_flight_chats.add(chat_username)
                 fut = executor.submit(
                     _dispatch_reply_task,
                     chat_username, chat_name, is_group, sticky_followup, candidate_names,
                     question_text, attached_imgs,
-                    recent_bot_replies, proactive_state, sticky_until, send_lock,
+                    recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
                 )
                 fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
 

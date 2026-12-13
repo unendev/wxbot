@@ -88,8 +88,8 @@ def _extract_at_user_list(source_xml: str) -> List[str]:
     return [u.strip() for u in m.group(1).split(",") if u.strip()]
 
 
-def _parse_appmsg_xml(xml_text: str, sub_type: int) -> Tuple[str, bool]:
-    """解析 local_type 低 32 位为 49 的 XML（引用回复、链接卡片等）"""
+def _parse_appmsg_xml(xml_text: str, sub_type: int, self_wxid: str = "") -> Tuple[str, bool, bool]:
+    """解析 local_type 低 32 位为 49 的 XML（引用回复、链接卡片等） -> (text, is_image, quoted_self)"""
     xml_clean = xml_text.strip()
     xml_start = xml_clean.find("<msg")
     if xml_start > 0:
@@ -97,11 +97,11 @@ def _parse_appmsg_xml(xml_text: str, sub_type: int) -> Tuple[str, bool]:
     try:
         root = ET.fromstring(xml_clean)
     except Exception:
-        return "", False
+        return "", False, False
 
     appmsg = root.find("appmsg")
     if appmsg is None:
-        return "", False
+        return "", False, False
 
     title = (appmsg.findtext("title") or "").strip()
     des = (appmsg.findtext("des") or "").strip()
@@ -114,6 +114,8 @@ def _parse_appmsg_xml(xml_text: str, sub_type: int) -> Tuple[str, bool]:
         refer = appmsg.find("refermsg")
         if refer is not None:
             ref_name = (refer.findtext("displayname") or "").strip()
+            ref_usr = (refer.findtext("chatusr") or "").strip()
+            quoted_self = bool(self_wxid and ref_usr == self_wxid)
             ref_type = (refer.findtext("type") or "").strip()
             ref_content = (refer.findtext("content") or "").strip()
             if ref_type == "3":
@@ -126,8 +128,9 @@ def _parse_appmsg_xml(xml_text: str, sub_type: int) -> Tuple[str, bool]:
                 ref_summary = ref_content[:120]
             if ref_summary:
                 prefix = f"「引用 {ref_name}: {ref_summary}」\n" if ref_name else f"「引用: {ref_summary}」\n"
-                return f"{prefix}{title}".strip(), False
-        return title, False
+                return f"{prefix}{title}".strip(), False, quoted_self
+            return title, False, quoted_self
+        return title, False, False
 
     # 链接 / 视频 / 公众号卡片
     parts = []
@@ -137,7 +140,7 @@ def _parse_appmsg_xml(xml_text: str, sub_type: int) -> Tuple[str, bool]:
         parts.append(des[:200])
     if url:
         parts.append(url[:300])
-    return "\n".join(parts).strip(), False
+    return "\n".join(parts).strip(), False, False
 
 
 class WeChatDBReader:
@@ -153,6 +156,7 @@ class WeChatDBReader:
         self.contacts: Dict[str, str] = {}          # username -> display_name (remark or nick_name)
         self.contact_aliases: Dict[str, Tuple[str, str]] = {}  # username -> (remark, nick_name)
         self.chatroom_auto_titles: Dict[str, List[str]] = {}   # unnamed @chatroom -> member-joined title candidates
+        self.chat_prev_names: Dict[str, List[str]] = {}        # renamed chat -> previous display names (for old HWND title match)
         self._file_sigs: Dict[str, Tuple[int, int, int, int]] = {}
         self._contact_sig: Optional[Tuple[int, int, int, int]] = None
         self._table_to_chat: Dict[str, str] = {}    # Msg_<md5> -> username
@@ -370,14 +374,18 @@ class WeChatDBReader:
                 logger.debug("chat_room auto-title resolution skipped: %s", e)
 
             self._contact_sig = sig
-            if not force and self.on_chat_renamed:
+            if not force:
                 for u, new_disp in self.contacts.items():
                     old_disp = prev_contacts.get(u)
                     if old_disp and old_disp != u and new_disp and new_disp != u and old_disp != new_disp:
-                        try:
-                            self.on_chat_renamed(old_disp, new_disp)
-                        except Exception as cb_e:
-                            logger.debug("on_chat_renamed callback error (%s -> %s): %s", old_disp, new_disp, cb_e)
+                        prev_list = self.chat_prev_names.setdefault(u, [])
+                        if old_disp not in prev_list:
+                            prev_list.append(old_disp)
+                        if self.on_chat_renamed:
+                            try:
+                                self.on_chat_renamed(old_disp, new_disp)
+                            except Exception as cb_e:
+                                logger.debug("on_chat_renamed callback error (%s -> %s): %s", old_disp, new_disp, cb_e)
             logger.debug("Refreshed %d contacts from contact.db", len(self.contacts))
         except Exception as e:
             logger.warning("Failed to refresh contacts: %s", e)
@@ -578,7 +586,9 @@ class WeChatDBReader:
             is_image = True
             raw_content_xml = body
         elif low32 == 49:
-            text, is_image = _parse_appmsg_xml(body, high32)
+            text, is_image, quoted_self = _parse_appmsg_xml(body, high32, self_wxid=self.self_wxid)
+            if quoted_self:
+                at_self = True
 
         if not text and not is_image:
             return None
@@ -848,10 +858,14 @@ class WeChatDBReader:
             return None
 
     def get_chat_match_names(self, chat_username: str) -> List[str]:
-        """返回该会话可能出现在独立微信窗口标题中的名称候选（备注、昵称、未命名群成员拼接名）"""
+        """返回该会话可能出现在独立微信窗口标题中的名称候选（备注、昵称、未命名群成员拼接名、历史旧名）"""
         names = []
         r, n = self.contact_aliases.get(chat_username, ("", ""))
-        for candidate in (r, n, self.contacts.get(chat_username, ""), *self.chatroom_auto_titles.get(chat_username, [])):
+        for candidate in (
+            r, n, self.contacts.get(chat_username, ""),
+            *self.chatroom_auto_titles.get(chat_username, []),
+            *self.chat_prev_names.get(chat_username, []),
+        ):
             if candidate and candidate not in names:
                 names.append(candidate)
         return names
