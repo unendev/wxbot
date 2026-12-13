@@ -457,6 +457,7 @@ def _proactive_task(
     candidate_names: List[str],
     recent_bot_replies: Dict[str, deque],
     proactive_state: Dict[str, Dict],
+    sticky_until: Dict[str, float],
     send_lock,
 ):
     reply = maybe_proactive_reply(chat_name)
@@ -469,9 +470,11 @@ def _proactive_task(
         target_hwnd, matched_title = refreshed
         if send_text_reply_to_hwnd(target_hwnd, matched_title, reply):
             recent_bot_replies[chat_username].append(reply)
-            st = proactive_state.setdefault(chat_username, {"last_ts": time.time(), "msg_count": 0})
-            st["last_ts"] = time.time()
+            now_done = time.time()
+            st = proactive_state.setdefault(chat_username, {"last_ts": now_done, "msg_count": 0})
+            st["last_ts"] = now_done
             st["msg_count"] = 0
+            sticky_until[chat_username] = now_done + STICKY_WINDOW_SEC
 
 
 def _check_deepseek_balance_task(send_lock, alert_state: Dict):
@@ -648,7 +651,7 @@ def main():
                             fut = executor.submit(
                                 _proactive_task,
                                 chat_username, chat_name, candidate_names,
-                                recent_bot_replies, proactive_state, send_lock,
+                                recent_bot_replies, proactive_state, sticky_until, send_lock,
                             )
                             fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
                     continue
