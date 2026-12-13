@@ -692,10 +692,21 @@ class WeChatDBReader:
                 thumb_path = cand_thm
 
         if not mp4_path:
-            mp4s = [p for p in vid_dir.glob("*.mp4") if abs(p.stat().st_mtime - target_ts) <= 45 and p.stat().st_size > 1024]
-            if mp4s:
-                mp4s.sort(key=lambda p: abs(p.stat().st_mtime - target_ts))
-                mp4_path = mp4s[0]
+            # 若先命中封面缩略图，短暂等待 .mp4 下载落盘（最多 ~2.5s）
+            for _ in range(5):
+                if m_md5:
+                    cand_mp4 = vid_dir / f"{m_md5.group(1).lower()}.mp4"
+                    if cand_mp4.exists() and cand_mp4.stat().st_size > 1024:
+                        mp4_path = cand_mp4
+                        break
+                mp4s = [p for p in vid_dir.glob("*.mp4") if abs(p.stat().st_mtime - target_ts) <= 45 and p.stat().st_size > 1024]
+                if mp4s:
+                    mp4s.sort(key=lambda p: abs(p.stat().st_mtime - target_ts))
+                    mp4_path = mp4s[0]
+                    break
+                if not thumb_path:
+                    break
+                time.sleep(0.5)
 
         if not thumb_path:
             thumbs = [p for p in vid_dir.glob("*_thumb.jpg") if abs(p.stat().st_mtime - target_ts) <= 45 and p.stat().st_size > 256]

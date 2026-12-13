@@ -326,7 +326,13 @@ def call_llm(
                 logger.warning("[%s] Failed to encode image #%d (%s): %s", chat_name, idx, img_p.name, e)
 
         if user_prompt:
-            user_content.append({"type": "text", "text": user_prompt})
+            has_vid = any(p.name.startswith("vid_") for p in all_images)
+            prompt_text = (
+                f"[系统提示：附带画面中包含微信视频预览（若为2x2拼图则是视频抽取的4个关键帧，若为单张图则是视频封面；"
+                f"请直接结合画面内容回答，不要一上来就说“看不了视频”，若有声音或未覆盖片段再如实说明只看到了关键帧/封面）]\n{user_prompt}"
+                if has_vid else user_prompt
+            )
+            user_content.append({"type": "text", "text": prompt_text})
         if not user_content:
             return ""
 
