@@ -36,6 +36,10 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
 
+GEMINI_8300_URL = os.getenv("GEMINI_8300_URL", "http://192.168.50.193:8300/v1/chat/completions").strip()
+GEMINI_8300_API_KEY = os.getenv("GEMINI_8300_API_KEY", "sk-geminixxxxx").strip()
+GEMINI_8300_MODEL = os.getenv("GEMINI_8300_MODEL", "gemini-4-neon").strip()
+
 MAX_HISTORY_TURNS = 30
 MAX_HISTORY_IMAGE_TURNS = 4
 memory_pool: Dict[str, Dict] = {}
@@ -69,6 +73,20 @@ TOOLS_SCHEMA = [
                     "content": {"type": "string", "description": "合并更新后的完整 Markdown 档案文本（450字以内）"}
                 },
                 "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_gemini_8300",
+            "description": "向免费外挂的 Gemini 模型（8300 端口）咨询知识类、科普、历史文化、游戏机制、技术原理或跨领域复杂问题，利用其更广的知识面获取参考答案。日常闲聊、玩梗、打招呼不要调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "要向 Gemini 咨询的清晰知识性问题"}
+                },
+                "required": ["question"],
             },
         },
     },
@@ -175,6 +193,36 @@ def record_observer_message(chat_name: str, sender_name: str, text: str):
             memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
 
 
+def _ask_gemini_8300(question: str) -> str:
+    if not GEMINI_8300_URL or not (question or "").strip():
+        return "8300 外挂模型未配置或问题为空，请直接回答。"
+    try:
+        resp = requests.post(
+            GEMINI_8300_URL,
+            headers={
+                "Authorization": f"Bearer {GEMINI_8300_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": GEMINI_8300_MODEL,
+                "messages": [
+                    {"role": "system", "content": "请用简洁、准确、客观的中文直接给出核心知识点和结论（控制在 300 字以内）。"},
+                    {"role": "user", "content": question.strip()},
+                ],
+                "temperature": 0.4,
+            },
+            timeout=(2.5, 25),
+        )
+        if resp.status_code == 200:
+            ans = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+            if ans:
+                return ans[:1500]
+        return f"8300 外挂模型返回状态 {resp.status_code}，请直接结合自身知识或联网搜索回答。"
+    except Exception as e:
+        logger.debug("ask_gemini_8300 fallback (%s)", e)
+        return "8300 外挂模型当前离线或连接超时，请直接结合自身知识或联网搜索回答。"
+
+
 def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
     try:
         args = json.loads(args_raw) if args_raw else {}
@@ -185,6 +233,8 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
         return memory_store.search_memory(chat_name, args.get("query", ""))
     if fn_name == "update_group_note":
         return memory_store.save_group_note(chat_name, args.get("content", ""))
+    if fn_name == "ask_gemini_8300":
+        return _ask_gemini_8300(args.get("question", ""))
     return f"未知工具: {fn_name}"
 
 
@@ -247,7 +297,8 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "1. 简明扼要，直击本质，日常交流控制在 50~100 字以内，不用客套开场白；严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有用户明确要求详析或写代码时按需展开。\n"
             "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
             "3. 遇到时事、新发布的产品/模型、天气、你不确定的事实或用户发来网页链接时，必须主动调用联网搜索（deepseek_web_search / deepseek_read_url）核实后再答，严禁凭旧记忆瞎猜。\n"
-            "4. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
+            "4. 遇到知识类、科普、历史文化、游戏机制、技术原理等需要广博知识面的问题时，可主动调用 `ask_gemini_8300` 向外挂 Gemini 模型取经比对，取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
+            "5. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
             f"{note_block}"
             f"{memory_block}"
         ),
