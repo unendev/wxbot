@@ -117,6 +117,7 @@ def clean_markdown_to_text(md_text: str) -> str:
     t = re.sub(r"^\s*[-*_]{3,}\s*$", "", t, flags=re.MULTILINE)
     t = re.sub(r"!\[(.*?)\]\(.*?\)", r"\1", t)
     t = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", t)
+    t = re.sub(r"\s*\[cite:\s*[\d,\s]+\]", "", t)
     t = re.sub(r"^(?:\[\d{1,2}(?:-\d{1,2}\s+)?\d{1,2}:\d{2}\]\s*)+", "", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
