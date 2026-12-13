@@ -410,10 +410,8 @@ def strip_bot_mentions(text: str) -> str:
 
 DEBOUNCE_TEXT_SECONDS = 1.2   # 普通纯文字极速防抖（总延迟 ~3s）
 DEBOUNCE_MEDIA_SECONDS = 2.8  # 发图或疑似等图提问时多等 2.8s，确保“前后文字 + 图片”打包成同一轮
-DEBOUNCE_WAIT_MORE_SECONDS = 10.0  # 用户明确说“后面还有几张/等我发完”时自动延长等待
 
 _VISUAL_CUE_RE = re.compile(r"(图|壁纸|截图|照片|表情|视频|画面|看看|这是啥|什么内容|怎么样|怎么看|刚才|那张|上面|里面|左下|右下|左上|右上)")
-_WAIT_MORE_RE = re.compile(r"(后面还有|还有几张|等会还有|等下发|等我发完|还没发完|接着发)")
 
 PROACTIVE_ENABLED = os.getenv("PROACTIVE_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 PROACTIVE_COOLDOWN_SEC = int(os.getenv("PROACTIVE_COOLDOWN_SEC", "900"))  # 同群至少间隔 15 分钟才允许主动冒泡
@@ -591,12 +589,10 @@ def main():
                         continue
 
                     if m.is_image:
-                        wait_sec = 5.0 if (chat_username in pending_batches and pending_batches[chat_username].get("wait_more")) else DEBOUNCE_MEDIA_SECONDS
+                        wait_sec = DEBOUNCE_MEDIA_SECONDS
                     elif m.text:
                         clean_preview = strip_bot_mentions(m.text) if is_group else m.text.strip()
-                        if _WAIT_MORE_RE.search(clean_preview):
-                            wait_sec = DEBOUNCE_WAIT_MORE_SECONDS
-                        elif not clean_preview or len(clean_preview) <= 3 or _VISUAL_CUE_RE.search(clean_preview):
+                        if not clean_preview or len(clean_preview) <= 3 or _VISUAL_CUE_RE.search(clean_preview):
                             wait_sec = DEBOUNCE_MEDIA_SECONDS
                         else:
                             wait_sec = DEBOUNCE_TEXT_SECONDS
@@ -613,13 +609,10 @@ def main():
                             "has_at": False,
                             "has_new_image": False,
                             "has_non_sticker_media": False,
-                            "wait_more": bool(m.text and _WAIT_MORE_RE.search(m.text)),
                             "deadline": now + wait_sec,
                         }
                         pending_batches[chat_username] = batch
                     else:
-                        if m.text and _WAIT_MORE_RE.search(m.text):
-                            batch["wait_more"] = True
                         batch["deadline"] = max(batch["deadline"], now + wait_sec)
 
                     if m.is_image:
