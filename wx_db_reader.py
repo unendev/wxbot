@@ -143,8 +143,9 @@ def _parse_appmsg_xml(xml_text: str, sub_type: int) -> Tuple[str, bool]:
 class WeChatDBReader:
     """微信 4.x 本地加密数据库只读增量监听器"""
 
-    def __init__(self, key_file: Path):
+    def __init__(self, key_file: Path, on_chat_renamed=None):
         self.key_file = Path(key_file)
+        self.on_chat_renamed = on_chat_renamed
         self.account_dir: Optional[Path] = None
         self.db_storage: Optional[Path] = None
         self.self_wxid: str = ""
@@ -310,6 +311,7 @@ class WeChatDBReader:
             return
 
         conn = None
+        prev_contacts = dict(self.contacts)
         try:
             conn = self._open_snapshot(rel)
             if not conn:
@@ -368,6 +370,14 @@ class WeChatDBReader:
                 logger.debug("chat_room auto-title resolution skipped: %s", e)
 
             self._contact_sig = sig
+            if not force and self.on_chat_renamed:
+                for u, new_disp in self.contacts.items():
+                    old_disp = prev_contacts.get(u)
+                    if old_disp and old_disp != u and new_disp and new_disp != u and old_disp != new_disp:
+                        try:
+                            self.on_chat_renamed(old_disp, new_disp)
+                        except Exception as cb_e:
+                            logger.debug("on_chat_renamed callback error (%s -> %s): %s", old_disp, new_disp, cb_e)
             logger.debug("Refreshed %d contacts from contact.db", len(self.contacts))
         except Exception as e:
             logger.warning("Failed to refresh contacts: %s", e)
@@ -693,7 +703,8 @@ class WeChatDBReader:
                 thumbs.sort(key=lambda p: abs(p.stat().st_mtime - target_ts))
                 thumb_path = thumbs[0]
 
-        out_path = self._img_cache_dir / f"vid_{msg.local_id}_{int(target_ts)}.jpg"
+        chat_tag = hashlib.md5(msg.chat_username.encode("utf-8")).hexdigest()[:6]
+        out_path = self._img_cache_dir / f"vid_{chat_tag}_{msg.local_id}_{int(target_ts)}.jpg"
 
         if mp4_path:
             try:
@@ -813,7 +824,8 @@ class WeChatDBReader:
             logger.warning("[%s] No .dat image file found for msg local_id=%d", msg.chat_name, msg.local_id)
             return None
 
-        out_path = self._img_cache_dir / f"img_{msg.local_id}_{dat_path.stem}.jpg"
+        chat_tag = hashlib.md5(msg.chat_username.encode("utf-8")).hexdigest()[:6]
+        out_path = self._img_cache_dir / f"img_{chat_tag}_{msg.local_id}_{dat_path.stem}.jpg"
         try:
             md = self._ensure_media_downloader()
             raw = md.decrypt_image(str(dat_path), aes_key=self.image_aes_key, xor_key=self.image_xor_key)

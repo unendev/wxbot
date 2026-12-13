@@ -75,7 +75,8 @@ import win32clipboard
 import win32con
 import win32gui
 
-from llm_service import call_llm, get_deepseek_balance, maybe_proactive_reply, record_observer_message
+import memory_store
+from llm_service import call_llm, get_deepseek_balance, maybe_proactive_reply, record_observer_message, rename_chat_session
 from wx_db_reader import InboundMessage, WeChatDBReader
 
 # =========================================================
@@ -524,8 +525,13 @@ def main():
         PRIVATE_TARGETS, PROACTIVE_ENABLED, PROACTIVE_COOLDOWN_SEC, PROACTIVE_MIN_MSGS
     )
 
+    def _handle_chat_renamed(old_name: str, new_name: str):
+        logger.info("Detected chat rename: '%s' -> '%s', migrating memory & notes", old_name, new_name)
+        memory_store.rename_chat_memory(old_name, new_name)
+        rename_chat_session(old_name, new_name)
+
     key_file = Path(__file__).parent / "db_keys.json"
-    reader = WeChatDBReader(key_file=key_file)
+    reader = WeChatDBReader(key_file=key_file, on_chat_renamed=_handle_chat_renamed)
 
     open_wins = scan_standalone_chat_windows()
     logger.info("Currently open standalone chat windows: %s", sorted(set(open_wins.keys())))

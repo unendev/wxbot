@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +39,7 @@ GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googl
 MAX_HISTORY_TURNS = 30
 MAX_HISTORY_IMAGE_TURNS = 4
 memory_pool: Dict[str, Dict] = {}
+_memory_lock = threading.Lock()
 
 TOOLS_SCHEMA = [
     {"type": "deepseek_web_search"},
@@ -134,14 +136,23 @@ def _trim_history_images(history: List[Dict], max_image_turns: int = MAX_HISTORY
 
 def get_or_create_session(chat_name: str) -> List[Dict]:
     now = time.time()
-    if chat_name not in memory_pool:
-        memory_pool[chat_name] = {
-            "history": _hydrate_history_from_db(chat_name, limit=20),
-            "last_time": now,
-        }
-    else:
-        memory_pool[chat_name]["last_time"] = now
-    return memory_pool[chat_name]["history"]
+    with _memory_lock:
+        if chat_name not in memory_pool:
+            memory_pool[chat_name] = {
+                "history": _hydrate_history_from_db(chat_name, limit=20),
+                "last_time": now,
+            }
+        else:
+            memory_pool[chat_name]["last_time"] = now
+        return list(memory_pool[chat_name]["history"])
+
+
+def rename_chat_session(old_name: str, new_name: str):
+    if not old_name or not new_name or old_name == new_name:
+        return
+    with _memory_lock:
+        if old_name in memory_pool and new_name not in memory_pool:
+            memory_pool[new_name] = memory_pool.pop(old_name)
 
 
 def record_observer_message(chat_name: str, sender_name: str, text: str):
@@ -149,11 +160,19 @@ def record_observer_message(chat_name: str, sender_name: str, text: str):
     if not text:
         return
     memory_store.append_message(chat_name, "observer", text, sender_name=sender_name)
-    history = get_or_create_session(chat_name)
     line = f"【{sender_name}】: {text}" if sender_name else text
-    history.append({"role": "user", "content": line})
-    if len(history) > MAX_HISTORY_TURNS * 2:
-        memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
+    with _memory_lock:
+        if chat_name not in memory_pool:
+            memory_pool[chat_name] = {
+                "history": _hydrate_history_from_db(chat_name, limit=20),
+                "last_time": time.time(),
+            }
+        else:
+            memory_pool[chat_name]["last_time"] = time.time()
+        history = memory_pool[chat_name]["history"]
+        history.append({"role": "user", "content": line})
+        if len(history) > MAX_HISTORY_TURNS * 2:
+            memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
 
 
 def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
@@ -221,6 +240,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
         "role": "system",
         "content": (
             "你是一个博学、严谨、语言机智风趣且接地气的微信聊天助手。\n"
+            "你的微信身份：你在群里叫「大丑」（大家也常叫你 bot、小丑、中丑）；别人 @大丑 或提到这些名字就是在叫你本人，千万不要自己再 @大丑。\n"
             f"当前真实时间：{now_str}。\n"
             f"{diet_persona}"
             "工作规范：\n"
@@ -348,15 +368,18 @@ def call_llm(
             memory_store.maybe_summarize_async(chat_name, _summarize_history)
 
             # 短期滑窗原生保留最近几轮图片/视频预览（超出上限的旧图自动降级为纯文本占位）
-            history.append({"role": "user", "content": final_user_msg})
-            history.append({"role": "assistant", "content": clean_reply})
-            _trim_history_images(history)
-            if len(history) > MAX_HISTORY_TURNS * 2:
-                memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
+            with _memory_lock:
+                cur_hist = memory_pool.setdefault(chat_name, {"history": [], "last_time": time.time()})["history"]
+                cur_hist.append({"role": "user", "content": final_user_msg})
+                cur_hist.append({"role": "assistant", "content": clean_reply})
+                _trim_history_images(cur_hist)
+                if len(cur_hist) > MAX_HISTORY_TURNS * 2:
+                    memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_TURNS * 2:]
+                mem_turns = len(memory_pool[chat_name]["history"]) // 2
 
             logger.info(
                 "[%s] LLM generation succeeded (duration: %.2fs, memory: %d/%d)",
-                chat_name, cost, len(memory_pool[chat_name]["history"]) // 2, MAX_HISTORY_TURNS
+                chat_name, cost, mem_turns, MAX_HISTORY_TURNS
             )
             return clean_reply
         except Exception as e:
@@ -434,10 +457,11 @@ def maybe_proactive_reply(chat_name: str) -> str:
             return ""
 
         memory_store.append_message(chat_name, "assistant", clean_reply)
-        history = get_or_create_session(chat_name)
-        history.append({"role": "assistant", "content": clean_reply})
-        if len(history) > MAX_HISTORY_TURNS * 2:
-            memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
+        with _memory_lock:
+            cur_hist = memory_pool.setdefault(chat_name, {"history": [], "last_time": time.time()})["history"]
+            cur_hist.append({"role": "assistant", "content": clean_reply})
+            if len(cur_hist) > MAX_HISTORY_TURNS * 2:
+                memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_TURNS * 2:]
 
         logger.info("[%s] Proactive group interjection triggered: '%s'", chat_name, clean_reply)
         return clean_reply

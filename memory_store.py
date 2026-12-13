@@ -201,6 +201,33 @@ def save_group_note(chat_name: str, content: str) -> str:
         return f"档案写入失败: {e}"
 
 
+def rename_chat_memory(old_name: str, new_name: str):
+    """群聊/联系人改名时同步迁移 SQLite 记忆与 group_notes Markdown 档案"""
+    if not old_name or not new_name or old_name == new_name:
+        return
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            conn.execute("UPDATE messages_log SET chat_name = ? WHERE chat_name = ?", (new_name, old_name))
+            existing_new = conn.execute("SELECT 1 FROM chat_summaries WHERE chat_name = ?", (new_name,)).fetchone()
+            if not existing_new:
+                conn.execute("UPDATE chat_summaries SET chat_name = ? WHERE chat_name = ?", (new_name, old_name))
+            conn.commit()
+        except Exception as e:
+            logger.warning("rename_chat_memory DB migration error (%s -> %s): %s", old_name, new_name, e)
+        finally:
+            conn.close()
+
+        old_p = _safe_note_path(old_name)
+        new_p = _safe_note_path(new_name)
+        try:
+            if old_p.exists() and not new_p.exists():
+                old_p.rename(new_p)
+                logger.info("Migrated group note: %s -> %s", old_p.name, new_p.name)
+        except Exception as e:
+            logger.warning("rename_chat_memory note rename error: %s", e)
+
+
 def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], str]):
     """若未摘要消息达到阈值，则在后台线程浓缩长期记忆"""
     with _db_lock:
@@ -236,7 +263,7 @@ def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], st
             transcript = "\n".join(transcript_lines)
 
             new_summary = summarizer_fn(old_summary, transcript)
-            if new_summary:
+            if new_summary and new_summary != old_summary:
                 with _db_lock:
                     conn = _get_conn()
                     try:
