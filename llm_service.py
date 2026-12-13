@@ -80,11 +80,11 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "ask_gemini_8300",
-            "description": "向免费外挂的 Gemini 模型（8300 端口）咨询知识类、科普、历史文化、游戏机制、技术原理或跨领域复杂问题，利用其更广的知识面获取参考答案。日常闲聊、玩梗、打招呼不要调用。",
+            "description": "向免费外挂的 Gemini 模型（8300 端口）咨询知识类、科普、历史文化、游戏机制、营养搭配、识图辨物或跨领域复杂问题；若本轮对话附带了图片，工具会自动把图片一并传给 Gemini 联合分析。日常闲聊、玩梗、打招呼不要调用。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "question": {"type": "string", "description": "要向 Gemini 咨询的清晰知识性问题"}
+                    "question": {"type": "string", "description": "要向 Gemini 咨询的清晰问题"}
                 },
                 "required": ["question"],
             },
@@ -193,9 +193,25 @@ def record_observer_message(chat_name: str, sender_name: str, text: str):
             memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
 
 
-def _ask_gemini_8300(question: str) -> str:
+def _encode_image_blocks(image_paths: Optional[List[Path]], chat_name: str = "wxbot") -> List[Dict]:
+    blocks: List[Dict] = []
+    for idx, img_p in enumerate(image_paths or [], 1):
+        if not img_p or not img_p.exists():
+            continue
+        try:
+            with open(img_p, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("utf-8")
+            blocks.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        except Exception as e:
+            logger.warning("[%s] Failed to encode image #%d (%s): %s", chat_name, idx, img_p.name, e)
+    return blocks
+
+
+def _ask_gemini_8300(question: str, image_paths: Optional[List[Path]] = None) -> str:
     if not GEMINI_8300_URL or not (question or "").strip():
         return "8300 外挂模型未配置或问题为空，请直接回答。"
+    img_blocks = _encode_image_blocks(image_paths, chat_name="8300")
+    user_payload = (img_blocks + [{"type": "text", "text": question.strip()}]) if img_blocks else question.strip()
     try:
         resp = requests.post(
             GEMINI_8300_URL,
@@ -207,11 +223,11 @@ def _ask_gemini_8300(question: str) -> str:
                 "model": GEMINI_8300_MODEL,
                 "messages": [
                     {"role": "system", "content": "请用简洁、准确、客观的中文直接给出核心知识点和结论（控制在 300 字以内）。"},
-                    {"role": "user", "content": question.strip()},
+                    {"role": "user", "content": user_payload},
                 ],
                 "temperature": 0.4,
             },
-            timeout=(2.5, 25),
+            timeout=(2.5, 50),
         )
         if resp.status_code == 200:
             ans = (resp.json()["choices"][0]["message"].get("content") or "").strip()
@@ -223,7 +239,7 @@ def _ask_gemini_8300(question: str) -> str:
         return "8300 外挂模型当前离线或连接超时，请直接结合自身知识或联网搜索回答。"
 
 
-def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
+def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Optional[List[Path]] = None) -> str:
     try:
         args = json.loads(args_raw) if args_raw else {}
     except Exception:
@@ -234,7 +250,7 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
     if fn_name == "update_group_note":
         return memory_store.save_group_note(chat_name, args.get("content", ""))
     if fn_name == "ask_gemini_8300":
-        return _ask_gemini_8300(args.get("question", ""))
+        return _ask_gemini_8300(args.get("question", ""), image_paths=image_paths)
     return f"未知工具: {fn_name}"
 
 
@@ -297,7 +313,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "1. 简明扼要，直击本质，日常交流控制在 50~100 字以内，不用客套开场白；严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有用户明确要求详析或写代码时按需展开。\n"
             "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
             "3. 遇到时事、新发布的产品/模型、天气、你不确定的事实或用户发来网页链接时，必须主动调用联网搜索（deepseek_web_search / deepseek_read_url）核实后再答，严禁凭旧记忆瞎猜。\n"
-            "4. 遇到知识类、科普、历史文化、游戏机制、技术原理等需要广博知识面的问题时，可主动调用 `ask_gemini_8300` 向外挂 Gemini 模型取经比对，取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
+            "4. 遇到知识类、科普、历史文化、游戏机制、技术原理或需要结合图片判断营养/辨物/细节的问题时，可主动调用 `ask_gemini_8300` 向外挂 Gemini 模型取经比对（当前轮图片会自动同步给它），取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
             "5. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
             f"{note_block}"
             f"{memory_block}"
@@ -305,7 +321,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     }
 
 
-def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7) -> str:
+def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7, image_paths: Optional[List[Path]] = None) -> str:
     headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
     working_msgs = list(messages)
 
@@ -342,7 +358,7 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
             fn_name = fn_info.get("name", "")
             fn_args = fn_info.get("arguments", "{}")
             logger.info("[%s] Tool call -> %s(%s)", chat_name, fn_name, fn_args[:100])
-            result_str = _execute_tool(chat_name, fn_name, fn_args)
+            result_str = _execute_tool(chat_name, fn_name, fn_args, image_paths=image_paths)
             working_msgs.append({
                 "role": "tool",
                 "tool_call_id": tc.get("id", ""),
@@ -367,14 +383,7 @@ def call_llm(
         all_images.append(image_path)
 
     if LLM_API_URL:
-        user_content = []
-        for idx, img_p in enumerate(all_images, 1):
-            try:
-                with open(img_p, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode("utf-8")
-                user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-            except Exception as e:
-                logger.warning("[%s] Failed to encode image #%d (%s): %s", chat_name, idx, img_p.name, e)
+        user_content = _encode_image_blocks(all_images, chat_name=chat_name)
 
         if user_prompt:
             has_vid = any(p.name.startswith("vid_") for p in all_images)
@@ -403,7 +412,7 @@ def call_llm(
 
         t0 = time.time()
         try:
-            raw_text = _post_chat_with_tools(chat_name, messages, temperature=LLM_TEMPERATURE)
+            raw_text = _post_chat_with_tools(chat_name, messages, temperature=LLM_TEMPERATURE, image_paths=all_images)
             cost = time.time() - t0
             if not raw_text:
                 return ""
