@@ -335,7 +335,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             meme_block = (
                 "\n【可用表情包库】：\n"
                 f"{meme_menu}\n"
-                "发图规则：日常吐槽、玩梗或情绪共鸣时，若确实合适，可在回复最末尾加上 `[表情:文件名]`（如 `[表情:ds_03.jpg]`），每轮最多 1 个；正经知识/工作问答不要硬发。\n"
+                "发图规则：日常吐槽、玩梗、情绪共鸣或轻松聊天时，积极在回复最末尾加上 `[表情:文件名]`（如 `[表情:heli_04.jpg]`）活跃气氛，每轮最多 1 个；仅在严肃学术/查天气汇率等纯客观查询时不发。\n"
             )
 
     return {
@@ -479,7 +479,7 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
                 tools_schema=std_tools,
                 temperature=temperature,
                 image_paths=image_paths,
-                req_timeout=(2.5, 22),
+                req_timeout=(2.5, 35),
             )
             if ans:
                 logger.info("[%s] Answered via Gemini-8300 (%s)", chat_name, GEMINI_8300_MODEL)
