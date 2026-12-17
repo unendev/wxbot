@@ -100,6 +100,23 @@ TOOLS_SCHEMA = [
 ]
 
 
+_MEME_TAG_RE = re.compile(r"\s*\[表情:([A-Za-z0-9_.\-]+)\]")
+_MEMES_INDEX_PATH = Path(__file__).parent / "memes" / "index.json"
+
+
+def _load_meme_menu() -> str:
+    if not _MEMES_INDEX_PATH.exists():
+        return ""
+    try:
+        items = json.loads(_MEMES_INDEX_PATH.read_text(encoding="utf-8"))
+        if not isinstance(items, list) or not items:
+            return ""
+        lines = [f"- {x['file']}（{x.get('emotion','')}: {x.get('desc','')}）" for x in items if isinstance(x, dict) and x.get("file")]
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
 def clean_markdown_to_text(md_text: str) -> str:
     """将大模型输出的 Markdown 清洗为干净的微信纯文本"""
     if not md_text:
@@ -311,6 +328,16 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "当群里提到家庭成员忌口/健康状况、家里厨具食材、或刚吃了什么菜时，主动调用 `update_group_note` 把要点更新进家庭饮食档案。\n"
         )
 
+    meme_block = ""
+    if "家庭" not in (chat_name or ""):
+        meme_menu = _load_meme_menu()
+        if meme_menu:
+            meme_block = (
+                "\n【可用表情包库】：\n"
+                f"{meme_menu}\n"
+                "发图规则：日常吐槽、玩梗或情绪共鸣时，若确实合适，可在回复最末尾加上 `[表情:文件名]`（如 `[表情:ds_03.jpg]`），每轮最多 1 个；正经知识/工作问答不要硬发。\n"
+            )
+
     return {
         "role": "system",
         "content": (
@@ -324,6 +351,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "3. 遇到时事、新发布的产品/模型、天气、汇率或你不确定的实时事实时，必须主动利用实时联网搜索核实后再答，严禁凭旧记忆瞎猜。\n"
             "4. 遇到知识类、科普、历史文化、游戏机制、技术原理或需要结合图片判断营养/辨物/细节的问题时，可主动调用 `ask_gemini_8300` 向外挂 Gemini 模型取经比对（当前轮图片会自动同步给它），取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
             "5. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
+            f"{meme_block}"
             f"{note_block}"
             f"{memory_block}"
         ),
@@ -531,6 +559,7 @@ def call_llm(
                 return ""
 
             clean_reply = clean_markdown_to_text(raw_text)
+            reply_for_mem = _MEME_TAG_RE.sub("", clean_reply).strip() or clean_reply
 
             # 写入短期滑窗与本地 SQLite 长期记忆
             img_tag = f"[附带 {len(all_images)} 张图片]" if len(all_images) > 1 else "[附带图片]"
@@ -538,14 +567,14 @@ def call_llm(
             if all_images and user_prompt:
                 text_for_log = f"{img_tag} {user_prompt}"
             memory_store.append_message(chat_name, "user", text_for_log)
-            memory_store.append_message(chat_name, "assistant", clean_reply)
+            memory_store.append_message(chat_name, "assistant", reply_for_mem)
             memory_store.maybe_summarize_async(chat_name, _summarize_history)
 
             # 短期滑窗原生保留最近几轮图片/视频预览（超出上限的旧图自动降级为纯文本占位）
             with _memory_lock:
                 cur_hist = memory_pool.setdefault(chat_name, {"history": [], "last_time": time.time()})["history"]
                 cur_hist.append({"role": "user", "content": final_user_msg})
-                cur_hist.append({"role": "assistant", "content": clean_reply})
+                cur_hist.append({"role": "assistant", "content": reply_for_mem})
                 _trim_history_images(cur_hist)
                 if len(cur_hist) > MAX_HISTORY_TURNS * 2:
                     memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_TURNS * 2:]

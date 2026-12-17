@@ -1,0 +1,122 @@
+[
+  {
+    "file": "ds_01.jpg",
+    "emotion": "熬夜",
+    "desc": "看电脑端杯子眼下黑青"
+  },
+  {
+    "file": "ds_02.jpg",
+    "emotion": "专注",
+    "desc": "双手敲击笔记本电脑"
+  },
+  {
+    "file": "ds_03.jpg",
+    "emotion": "崩溃",
+    "desc": "对着电脑流泪哭泣"
+  },
+  {
+    "file": "ds_04.jpg",
+    "emotion": "生气",
+    "desc": "对电脑冒青筋生气"
+  },
+  {
+    "file": "ds_05.jpg",
+    "emotion": "疲惫",
+    "desc": "抱着杯子无神看前方"
+  },
+  {
+    "file": "ds_06.jpg",
+    "emotion": "期待",
+    "desc": "趴键盘伸手眼冒星星"
+  },
+  {
+    "file": "ds_07.jpg",
+    "emotion": "可怜",
+    "desc": "趴键盘眼含泪光看人"
+  },
+  {
+    "file": "ds_08.jpg",
+    "emotion": "暴躁",
+    "desc": "敲键盘冒白烟青筋"
+  },
+  {
+    "file": "heli_01.jpg",
+    "emotion": "疑惑",
+    "desc": "水中狗头配字这河里吗"
+  },
+  {
+    "file": "heli_02.jpg",
+    "emotion": "玩梗",
+    "desc": "戴头巾狗头配字这恒河里"
+  },
+  {
+    "file": "heli_03.jpg",
+    "emotion": "玩梗",
+    "desc": "戴格子帽狗头配字这泰河里了"
+  },
+  {
+    "file": "heli_04.jpg",
+    "emotion": "吐槽",
+    "desc": "岩浆中狗头配字这并非河里"
+  },
+  {
+    "file": "heli_05.jpg",
+    "emotion": "无语",
+    "desc": "白毛环绕狗头配字这你妈河里"
+  },
+  {
+    "file": "heli_06.jpg",
+    "emotion": "玩梗",
+    "desc": "角色环绕狗头配字这贞德河里吗"
+  },
+  {
+    "file": "heli_07.jpg",
+    "emotion": "整活",
+    "desc": "盒中狗头探出配字这盒里吗"
+  },
+  {
+    "file": "heli_08.jpg",
+    "emotion": "疑惑",
+    "desc": "无耳狗头水中配字这河狸吗"
+  },
+  {
+    "file": "kisa_01.jpg",
+    "emotion": "开心元气",
+    "desc": "举手欢呼旁有星星无文字"
+  },
+  {
+    "file": "kisa_02.jpg",
+    "emotion": "好奇疑惑",
+    "desc": "托腮思考旁有问号无文字"
+  },
+  {
+    "file": "kisa_03.jpg",
+    "emotion": "震惊慌张",
+    "desc": "捂嘴惊讶旁有黄叹号无文字"
+  },
+  {
+    "file": "kisa_04.jpg",
+    "emotion": "兴奋大笑",
+    "desc": "开心张嘴挥手周围有爱心"
+  },
+  {
+    "file": "kisa_05.jpg",
+    "emotion": "安静祈祷",
+    "desc": "闭眼合十双手周围有爱心"
+  },
+  {
+    "file": "kisa_06.jpg",
+    "emotion": "温暖治愈",
+    "desc": "微笑抱小猫周围有爱心"
+  },
+  {
+    "file": "kisa_07.jpg",
+    "emotion": "害羞喜欢",
+    "desc": "双手捧红心眼含泪光"
+  },
+  {
+    "file": "kisa_08.jpg",
+    "emotion": "温柔陪伴",
+    "desc": "微笑靠着小猫旁有爱心"
+  }
+]

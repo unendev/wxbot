@@ -169,6 +169,32 @@ def set_clipboard_text(text: str) -> bool:
     return False
 
 
+def set_clipboard_image(img_path: Path) -> bool:
+    try:
+        import io
+        from PIL import Image
+        with Image.open(img_path) as im:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="BMP")
+            dib_data = buf.getvalue()[14:]
+    except Exception as e:
+        logger.warning("Failed to prepare DIB for %s: %s", img_path, e)
+        return False
+
+    for _ in range(5):
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_DIB, dib_data)
+            finally:
+                win32clipboard.CloseClipboard()
+            return True
+        except Exception:
+            time.sleep(0.05)
+    return False
+
+
 def get_window_dpi_scale(hwnd: int) -> float:
     try:
         dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
@@ -304,7 +330,7 @@ def _split_long_reply(text: str, max_chunk: int = 160) -> List[str]:
     return chunks or [t]
 
 
-def _paste_and_send_once(hwnd: int, chat_name: str, chunk: str) -> bool:
+def _focus_input_and_paste(hwnd: int, chat_name: str, paste_fn, log_label: str) -> bool:
     if not win32gui.IsWindow(hwnd):
         logger.warning("[%s] Target window HWND=%d no longer exists", chat_name, hwnd)
         return False
@@ -330,21 +356,32 @@ def _paste_and_send_once(hwnd: int, chat_name: str, chunk: str) -> bool:
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
     time.sleep(0.08)
 
-    if not set_clipboard_text(chunk):
-        logger.error("[%s] Failed to write clipboard text", chat_name)
+    if not paste_fn():
         return False
-    time.sleep(0.06)
+    time.sleep(0.12)
 
     _send_vk_combo([VK_CONTROL, VK_V], [VK_V, VK_CONTROL])
-    time.sleep(0.15)
+    time.sleep(0.22)
     _send_vk_combo([VK_RETURN], [VK_RETURN])
     time.sleep(0.10)
 
     logger.info(
-        "[%s] Reply dispatched (HWND=%d, rect=%dx%d, dpi=%.2f, len=%d)",
-        chat_name, hwnd, width, height, dpi_scale, len(chunk)
+        "[%s] %s dispatched (HWND=%d, rect=%dx%d, dpi=%.2f)",
+        chat_name, log_label, hwnd, width, height, dpi_scale
     )
     return True
+
+
+def _paste_and_send_once(hwnd: int, chat_name: str, chunk: str) -> bool:
+    return _focus_input_and_paste(
+        hwnd, chat_name, lambda: set_clipboard_text(chunk), f"Reply (len={len(chunk)})"
+    )
+
+
+def _paste_meme_once(hwnd: int, chat_name: str, meme_path: Path) -> bool:
+    return _focus_input_and_paste(
+        hwnd, chat_name, lambda: set_clipboard_image(meme_path), f"Meme ({meme_path.name})"
+    )
 
 
 def send_text_reply_to_hwnd(hwnd: int, chat_name: str, reply_text: str, llm_elapsed: float = 0.0) -> bool:
@@ -419,6 +456,21 @@ PROACTIVE_MIN_MSGS = int(os.getenv("PROACTIVE_MIN_MSGS", "4"))          # 至少
 STICKY_WINDOW_SEC = int(os.getenv("STICKY_WINDOW_SEC", "180"))          # 群聊 @ 一次后保持 3 分钟免 @ 追问窗口
 
 
+_MEME_TAG_RE = re.compile(r"\s*\[表情:([A-Za-z0-9_.\-]+)\]")
+_MEMES_DIR = Path(__file__).parent / "memes"
+
+
+def _extract_meme_and_text(raw_reply: str) -> Tuple[str, Optional[Path]]:
+    m = _MEME_TAG_RE.search(raw_reply or "")
+    meme_path = None
+    if m:
+        cand = (_MEMES_DIR / m.group(1)).resolve()
+        if cand.parent == _MEMES_DIR.resolve() and cand.exists():
+            meme_path = cand
+    clean_text = _MEME_TAG_RE.sub("", raw_reply or "").strip()
+    return clean_text, meme_path
+
+
 def _dispatch_reply_task(
     chat_username: str,
     chat_name: str,
@@ -445,6 +497,8 @@ def _dispatch_reply_task(
             logger.warning("[%s] Empty LLM response, skipped sending", chat_name)
         return
 
+    clean_text, meme_path = _extract_meme_and_text(reply)
+
     with send_lock:
         refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
         if not refreshed:
@@ -452,8 +506,14 @@ def _dispatch_reply_task(
             return
         target_hwnd, matched_title = refreshed
         known_chat_hwnds[chat_username] = target_hwnd
-        if send_text_reply_to_hwnd(target_hwnd, matched_title, reply, llm_elapsed=llm_elapsed):
-            recent_bot_replies[chat_username].append(reply)
+        sent_ok = True
+        if clean_text:
+            sent_ok = send_text_reply_to_hwnd(target_hwnd, matched_title, clean_text, llm_elapsed=llm_elapsed)
+        if sent_ok and meme_path:
+            time.sleep(random.uniform(0.7, 1.3))
+            _paste_meme_once(target_hwnd, matched_title, meme_path)
+        if sent_ok:
+            recent_bot_replies[chat_username].append(clean_text or reply)
             now_done = time.time()
             st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
             st["last_ts"] = now_done
