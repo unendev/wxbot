@@ -1,43 +1,38 @@
 [
   {
-    "file": "ds_01.jpg",
-    "emotion": "熬夜",
-    "desc": "看电脑端杯子眼下黑青"
+    "file": "gb_02.jpg",
+    "emotion": "嘲讽",
+    "desc": "黑底白字「急了」"
   },
   {
-    "file": "ds_02.jpg",
-    "emotion": "专注",
-    "desc": "双手敲击笔记本电脑"
+    "file": "gb_03.jpg",
+    "emotion": "安抚",
+    "desc": "黑底白字「别急」"
   },
   {
-    "file": "ds_03.jpg",
-    "emotion": "崩溃",
-    "desc": "对着电脑流泪哭泣"
+    "file": "gb_04.jpg",
+    "emotion": "催促",
+    "desc": "黑底白字「很急」"
   },
   {
-    "file": "ds_04.jpg",
-    "emotion": "生气",
-    "desc": "对电脑冒青筋生气"
+    "file": "gb_05.jpg",
+    "emotion": "急躁",
+    "desc": "黑底红字「很急」"
   },
   {
-    "file": "ds_05.jpg",
-    "emotion": "疲惫",
-    "desc": "抱着杯子无神看前方"
+    "file": "gb_06.jpg",
+    "emotion": "淡定",
+    "desc": "黑底白字「不急」"
   },
   {
-    "file": "ds_06.jpg",
-    "emotion": "期待",
-    "desc": "趴键盘伸手眼冒星星"
+    "file": "gb_07.jpg",
+    "emotion": "反问",
+    "desc": "黑底白字「你急什么」"
   },
   {
-    "file": "ds_07.jpg",
-    "emotion": "可怜",
-    "desc": "趴键盘眼含泪光看人"
-  },
-  {
-    "file": "ds_08.jpg",
-    "emotion": "暴躁",
-    "desc": "敲键盘冒白烟青筋"
+    "file": "gb_08.jpg",
+    "emotion": "玩梗",
+    "desc": "黑底「我知道你很急 但你先别急」"
   },
   {
     "file": "heli_01.jpg",
