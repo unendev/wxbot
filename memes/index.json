@@ -1,5 +1,70 @@
 [
   {
+    "file": "my_01.jpg",
+    "emotion": "晚安犯困",
+    "desc": "盖被子睡着冒鼻涕泡的橘猫"
+  },
+  {
+    "file": "my_02.jpg",
+    "emotion": "点名提醒",
+    "desc": "端坐桌前立牌「极个别同志」橘猫"
+  },
+  {
+    "file": "my_03.jpg",
+    "emotion": "赞同认可",
+    "desc": "眯眼举绿色对勾牌子的真猫"
+  },
+  {
+    "file": "my_04.jpg",
+    "emotion": "无语尴尬",
+    "desc": "鸳鸯眼流汗冒省略号的橘猫"
+  },
+  {
+    "file": "my_05.jpg",
+    "emotion": "疑惑不解",
+    "desc": "头顶大黑问号探头的橘猫"
+  },
+  {
+    "file": "my_06.jpg",
+    "emotion": "擦汗无语",
+    "desc": "圆脸流汗冒省略号的鸳鸯眼猫"
+  },
+  {
+    "file": "my_07.jpg",
+    "emotion": "夸赞点赞",
+    "desc": "开心竖起大拇指点赞的橘猫"
+  },
+  {
+    "file": "my_08.jpg",
+    "emotion": "送花示好",
+    "desc": "手持黄色小花微笑的Q版少女"
+  },
+  {
+    "file": "my_09.jpg",
+    "emotion": "小生气",
+    "desc": "龇牙咧嘴小炸毛的橘猫"
+  },
+  {
+    "file": "my_10.jpg",
+    "emotion": "投喂比心",
+    "desc": "举汉堡配字「爱你~堡堡」的橘猫"
+  },
+  {
+    "file": "my_11.jpg",
+    "emotion": "懵圈疑惑",
+    "desc": "头顶大红问号呆滞的Q版少女"
+  },
+  {
+    "file": "my_12.jpg",
+    "emotion": "委屈哭哭",
+    "desc": "泪眼汪汪含泪委屈的粉发女仆"
+  },
+  {
+    "file": "my_13.jpg",
+    "emotion": "怀疑盯人",
+    "desc": "拿撬棍冒问号斜眼看的粉发女仆"
+  },
+  {
     "file": "kisa_01.jpg",
     "emotion": "开心元气",
     "desc": "举手欢呼旁有星星无文字"
