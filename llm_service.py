@@ -124,7 +124,8 @@ def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
     if not meme_menu:
         return ""
     rule = extra_rule or (
-        "发图规则：日常聊天、安慰、共情或夸赞时，优先选用可爱猫猫与Q版表情（`my_*` 和 `kisa_*`）；"
+        "发图规则：日常聊天、安慰、共情、夸赞或道晚安时，优先选用可爱猫猫、真猫柴犬与Q版表情"
+        "（`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）；"
         "只有在非常熟的朋友明显相互玩梗吐槽时才偶尔用 `heli_*` 狗头梗图，严禁发带嘲讽或冒犯意味的图。"
         "每轮最多在最末尾加 1 个 `[表情:文件名]`；正经知识/客观查询时不发。"
     )
@@ -645,7 +646,8 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
     meme_block = _build_meme_block(
         chat_name,
         extra_rule=(
-            "发图规则：群友发图或斗图氛围轻松时，优先选用可爱猫猫与Q版表情（`my_*` 和 `kisa_*`）接梗，"
+            "发图规则：群友发图或斗图氛围轻松时，优先选用可爱猫猫、真猫柴犬与Q版表情"
+            "（`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）接梗，"
             "非常熟的朋友明显玩梗吐槽时可偶尔用 `heli_*`。可以在回复末尾加 1 个 `[表情:文件名]`（也可仅回复 1 个 `[表情:文件名]`）。"
         ),
     )

@@ -133,5 +133,165 @@
     "file": "heli_08.jpg",
     "emotion": "疑惑",
     "desc": "无耳狗头水中配字这河狸吗"
+  },
+  {
+    "file": "nacho_01.jpg",
+    "emotion": "吃播开心",
+    "desc": "大口吃汉堡的银发猫耳少女"
+  },
+  {
+    "file": "nacho_02.jpg",
+    "emotion": "委屈大哭",
+    "desc": "捂脸大哭眼泪汪汪的银发猫耳少女"
+  },
+  {
+    "file": "nacho_03.jpg",
+    "emotion": "探头观察",
+    "desc": "歪头探脑好奇看人的银发猫耳少女"
+  },
+  {
+    "file": "nacho_04.jpg",
+    "emotion": "打招呼",
+    "desc": "挥手配字Hi热情问好的银发猫耳少女"
+  },
+  {
+    "file": "nacho_05.jpg",
+    "emotion": "摸头安慰",
+    "desc": "被温柔摸头开心蹭蹭的银发猫耳少女"
+  },
+  {
+    "file": "nacho_06.jpg",
+    "emotion": "得意乖巧",
+    "desc": "闭眼微笑嘴角上扬的银发猫耳少女"
+  },
+  {
+    "file": "nacho_07.jpg",
+    "emotion": "期待闪闪",
+    "desc": "双眼冒蓝色星星发光的银发猫耳少女"
+  },
+  {
+    "file": "nacho_08.jpg",
+    "emotion": "开心大笑",
+    "desc": "眯眼张嘴大笑的银发猫耳少女"
+  },
+  {
+    "file": "nacho_09.jpg",
+    "emotion": "气鼓鼓",
+    "desc": "头冒红井字小炸毛的银发猫耳少女"
+  },
+  {
+    "file": "nacho_10.jpg",
+    "emotion": "晚安睡觉",
+    "desc": "趴枕头熟睡冒ZZZ的银发猫耳少女"
+  },
+  {
+    "file": "tudou_01.jpg",
+    "emotion": "瞪眼发呆",
+    "desc": "睁大圆眼认真盯人的灰白真猫"
+  },
+  {
+    "file": "tudou_02.jpg",
+    "emotion": "乖巧旁观",
+    "desc": "端坐看戏一脸无辜的灰白真猫"
+  },
+  {
+    "file": "tudou_03.jpg",
+    "emotion": "嘴馋舔嘴",
+    "desc": "伸粉舌头舔嘴角的灰白真猫"
+  },
+  {
+    "file": "tudou_04.jpg",
+    "emotion": "求摸头",
+    "desc": "被手指轻点脑袋仰头的灰白真猫"
+  },
+  {
+    "file": "tudou_05.jpg",
+    "emotion": "严肃凝视",
+    "desc": "圆脸直视镜头不说话的灰白真猫"
+  },
+  {
+    "file": "tudou_06.jpg",
+    "emotion": "悠闲躺平",
+    "desc": "揣起小手趴在软垫上的灰白真猫"
+  },
+  {
+    "file": "shiba_01.jpg",
+    "emotion": "开心笑",
+    "desc": "坐在车窗边咧嘴微笑的柴犬"
+  },
+  {
+    "file": "shiba_02.jpg",
+    "emotion": "乖巧等待",
+    "desc": "端正坐地上抬头看人的柴犬"
+  },
+  {
+    "file": "shiba_03.jpg",
+    "emotion": "认真搬砖",
+    "desc": "戴耳机坐桌前敲笔记本电脑的柴犬"
+  },
+  {
+    "file": "shiba_04.jpg",
+    "emotion": "微妙斜眼",
+    "desc": "眯眼歪嘴一脸懂的都懂的柴犬"
+  },
+  {
+    "file": "theresa_01.jpg",
+    "emotion": "调皮眨眼",
+    "desc": "眨眼微笑可爱wink的粉发Q版角色"
+  },
+  {
+    "file": "theresa_02.jpg",
+    "emotion": "比心示好",
+    "desc": "双手比爱心笑眼弯弯的粉发Q版角色"
+  },
+  {
+    "file": "theresa_03.jpg",
+    "emotion": "开心满足",
+    "desc": "眯眼灿烂大笑的粉发Q版角色"
+  },
+  {
+    "file": "theresa_04.jpg",
+    "emotion": "馋了躺平",
+    "desc": "戴小帽趴桌流口水的粉发Q版角色"
+  },
+  {
+    "file": "theresa_05.jpg",
+    "emotion": "看屏疑惑",
+    "desc": "盯电脑头冒问号的粉发Q版角色"
+  },
+  {
+    "file": "theresa_06.jpg",
+    "emotion": "慌张晕圈",
+    "desc": "蚊香眼流汗惊慌失措的粉发Q版角色"
+  },
+  {
+    "file": "fumo_01.jpg",
+    "emotion": "惊讶",
+    "desc": "红衣毛绒玩偶配字诶！"
+  },
+  {
+    "file": "fumo_02.jpg",
+    "emotion": "冷静盯人",
+    "desc": "蓝色头发半眯眼淡定盯人的Fumo玩偶"
+  },
+  {
+    "file": "fumo_03.jpg",
+    "emotion": "晚安",
+    "desc": "灰发黄领结玩偶配字晚安"
+  },
+  {
+    "file": "kokomi_01.jpg",
+    "emotion": "小生气",
+    "desc": "额角冒井字微微不悦的心海Q版表情"
+  },
+  {
+    "file": "kokomi_02.jpg",
+    "emotion": "点赞认可",
+    "desc": "眨眼竖大拇指的心海Q版表情"
+  },
+  {
+    "file": "kokomi_03.jpg",
+    "emotion": "开心欢笑",
+    "desc": "闭眼大笑满脸开心的心海Q版表情"
   }
 ]
