@@ -117,6 +117,20 @@ def _load_meme_menu() -> str:
         return ""
 
 
+def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
+    if "家庭" in (chat_name or ""):
+        return ""
+    meme_menu = _load_meme_menu()
+    if not meme_menu:
+        return ""
+    rule = extra_rule or (
+        "发图规则：日常聊天、安慰、共情或夸赞时，优先选用可爱猫猫与Q版表情（`my_*` 和 `kisa_*`）；"
+        "只有在非常熟的朋友明显相互玩梗吐槽时才偶尔用 `heli_*` 狗头梗图，严禁发带嘲讽或冒犯意味的图。"
+        "每轮最多在最末尾加 1 个 `[表情:文件名]`；正经知识/客观查询时不发。"
+    )
+    return f"\n【可用表情包库】：\n{meme_menu}\n{rule}\n"
+
+
 def clean_markdown_to_text(md_text: str) -> str:
     """将大模型输出的 Markdown 清洗为干净的微信纯文本"""
     if not md_text:
@@ -328,15 +342,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "当群里提到家庭成员忌口/健康状况、家里厨具食材、或刚吃了什么菜时，主动调用 `update_group_note` 把要点更新进家庭饮食档案。\n"
         )
 
-    meme_block = ""
-    if "家庭" not in (chat_name or ""):
-        meme_menu = _load_meme_menu()
-        if meme_menu:
-            meme_block = (
-                "\n【可用表情包库】：\n"
-                f"{meme_menu}\n"
-                "发图规则：日常聊天、安慰、共情或夸赞时，优先选用可爱猫猫与Q版表情（`my_*` 和 `kisa_*`）；只有在非常熟的朋友明显相互玩梗吐槽时才偶尔用 `heli_*` 狗头梗图，严禁发带嘲讽或冒犯意味的图。每轮最多在最末尾加 1 个 `[表情:文件名]`；正经知识/客观查询时不发。\n"
-            )
+    meme_block = _build_meme_block(chat_name)
 
     return {
         "role": "system",
@@ -616,16 +622,16 @@ def call_llm(
     return "【系统提示】尚未配置大模型 API，请检查 .env 文件。"
 
 
-def maybe_proactive_reply(chat_name: str) -> str:
+def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = None) -> str:
     """
-    克制型真人水群判定：阅读最近群聊流水，自行判断是否值得自然插一句。
+    克制型真人水群判定：阅读最近群聊流水（含最近图片/表情包），自行判断是否值得自然插一句或顺带发表情包。
     不值得插嘴时返回空字符串。
     """
     if not LLM_API_URL or not LLM_API_KEY:
         return ""
 
     recent = memory_store.get_recent_messages(chat_name, limit=10)
-    if len(recent) < 4:
+    if len(recent) < 2:
         return ""
 
     lines = []
@@ -636,33 +642,51 @@ def maybe_proactive_reply(chat_name: str) -> str:
 
     long_summary = memory_store.get_summary(chat_name)
     summary_hint = f"\n【群长期背景】：{long_summary}\n" if long_summary else ""
+    meme_block = _build_meme_block(
+        chat_name,
+        extra_rule=(
+            "发图规则：群友发图或斗图氛围轻松时，优先选用可爱猫猫与Q版表情（`my_*` 和 `kisa_*`）接梗，"
+            "非常熟的朋友明显玩梗吐槽时可偶尔用 `heli_*`。可以在回复末尾加 1 个 `[表情:文件名]`（也可仅回复 1 个 `[表情:文件名]`）。"
+        ),
+    )
 
     sys_msg = {
         "role": "system",
         "content": (
             "你是一个在亲友小群里潜水的真人性格群友（冷静、机智、懂梗、接地气，绝不端着，绝不说客服套话）。\n"
-            "现在群里没人 @ 你。请你阅读最近几句聊天记录，自己判断要不要顺便冒泡接一句。\n"
+            "现在群里没人 @ 你。请你阅读最近几句聊天记录（以及群友刚发的图片/表情包），自己判断要不要顺便冒泡接一句。\n"
             "铁律：\n"
             "1. 如果话题平淡、别人正在严肃私聊、你插不上嘴或没必要刷存在感，请**只回复 `[SILENT]`** 三个字+括号，不要多说一个字；\n"
-            "2. 只有当你真有好玩的吐槽、神补刀、或者正好能用一句话帮上忙时，才自然发一句 **15~50 字** 的短回复；\n"
-            "3. 如果需要核实某个时事/事实才能接上梗，可以先调用联网搜索再决定。\n"
+            "2. 当你有好玩的吐槽、神补刀、或者群友在发图/斗图适合跟着捧场接梗时，自然发一句 **10~45 字** 的短回复"
+            + ("（可顺带在末尾贴 1 个 `[表情:文件名]`，或只发 1 个表情包）；\n" if meme_block else "；\n")
+            + "3. 如果需要核实某个时事/事实才能接上梗，可以先调用联网搜索再决定。\n"
+            f"{meme_block}"
             f"{summary_hint}"
         ),
     }
-    user_msg = {"role": "user", "content": f"以下是群里刚聊的几句话：\n{transcript}\n\n请决定保持 `[SILENT]` 还是自然冒泡一句："}
+    prompt_text = f"以下是群里刚聊的几句话：\n{transcript}\n\n请决定保持 `[SILENT]` 还是自然冒泡一句："
+    if image_paths:
+        content_blocks = _encode_image_blocks(image_paths)
+        content_blocks.append({"type": "text", "text": prompt_text})
+        user_msg = {"role": "user", "content": content_blocks}
+    else:
+        user_msg = {"role": "user", "content": prompt_text}
 
     try:
         raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8)
         if not raw or "[SILENT]" in raw.upper():
             return ""
         clean_reply = clean_markdown_to_text(raw)
-        if not clean_reply or len(clean_reply) > 120:
+        plain_text = _MEME_TAG_RE.sub("", clean_reply).strip()
+        has_meme = bool(_MEME_TAG_RE.search(clean_reply))
+        if (not plain_text and not has_meme) or len(plain_text) > 120:
             return ""
 
-        memory_store.append_message(chat_name, "assistant", clean_reply)
+        reply_for_mem = plain_text or "[发送了表情包]"
+        memory_store.append_message(chat_name, "assistant", reply_for_mem)
         with _memory_lock:
             cur_hist = memory_pool.setdefault(chat_name, {"history": [], "last_time": time.time()})["history"]
-            cur_hist.append({"role": "assistant", "content": clean_reply})
+            cur_hist.append({"role": "assistant", "content": reply_for_mem})
             if len(cur_hist) > MAX_HISTORY_TURNS * 2:
                 memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_TURNS * 2:]
 

@@ -76,6 +76,7 @@ import win32con
 import win32gui
 
 import memory_store
+import priceai_monitor
 from llm_service import call_llm, get_deepseek_balance, maybe_proactive_reply, record_observer_message, rename_chat_session
 from wx_db_reader import InboundMessage, WeChatDBReader
 
@@ -111,6 +112,8 @@ BALANCE_ALERT_THRESHOLD = float(os.getenv("DEEPSEEK_BALANCE_ALERT_THRESHOLD", "5
 BALANCE_CHECK_INTERVAL = int(os.getenv("DEEPSEEK_BALANCE_CHECK_INTERVAL", "3600"))
 BALANCE_ALERT_COOLDOWN = int(os.getenv("DEEPSEEK_BALANCE_ALERT_COOLDOWN", "43200"))
 BALANCE_ALERT_TARGET = os.getenv("DEEPSEEK_BALANCE_ALERT_TARGET", "渥奇").strip() or "渥奇"
+PRICEAI_CHECK_INTERVAL = priceai_monitor.POLL_INTERVAL_SECONDS
+PRICEAI_ALERT_TARGET = os.getenv("PRICEAI_PUSH_TARGET", BALANCE_ALERT_TARGET).strip() or BALANCE_ALERT_TARGET
 
 # =========================================================
 # 3. 纯 Win32 输入与剪贴板原语 (零 UIA / 零 COM 依赖)
@@ -471,6 +474,48 @@ def _extract_meme_and_text(raw_reply: str) -> Tuple[str, Optional[Path]]:
     return clean_text, meme_path
 
 
+def _send_reply_with_meme(
+    chat_username: str,
+    chat_name: str,
+    is_group: bool,
+    candidate_names: List[str],
+    raw_reply: str,
+    llm_elapsed: float,
+    recent_bot_replies: Dict[str, deque],
+    proactive_state: Dict[str, Dict],
+    sticky_until: Dict[str, float],
+    known_chat_hwnds: Dict[str, int],
+    send_lock,
+) -> bool:
+    clean_text, meme_path = _extract_meme_and_text(raw_reply)
+    if not clean_text and not meme_path:
+        return False
+
+    with send_lock:
+        refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
+        if not refreshed:
+            logger.warning("[%s] Target window closed before reply dispatch", chat_name)
+            return False
+        target_hwnd, matched_title = refreshed
+        known_chat_hwnds[chat_username] = target_hwnd
+        sent_ok = True
+        if clean_text:
+            sent_ok = send_text_reply_to_hwnd(target_hwnd, matched_title, clean_text, llm_elapsed=llm_elapsed)
+        if sent_ok and meme_path:
+            if clean_text:
+                time.sleep(random.uniform(0.7, 1.3))
+            sent_ok = _paste_meme_once(target_hwnd, matched_title, meme_path)
+        if sent_ok:
+            recent_bot_replies[chat_username].append(clean_text or raw_reply)
+            now_done = time.time()
+            st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
+            st["last_ts"] = now_done
+            st["msg_count"] = 0
+            if is_group:
+                sticky_until[chat_username] = now_done + STICKY_WINDOW_SEC
+        return sent_ok
+
+
 def _dispatch_reply_task(
     chat_username: str,
     chat_name: str,
@@ -497,35 +542,18 @@ def _dispatch_reply_task(
             logger.warning("[%s] Empty LLM response, skipped sending", chat_name)
         return
 
-    clean_text, meme_path = _extract_meme_and_text(reply)
-
-    with send_lock:
-        refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
-        if not refreshed:
-            logger.warning("[%s] Target window closed before reply dispatch", chat_name)
-            return
-        target_hwnd, matched_title = refreshed
-        known_chat_hwnds[chat_username] = target_hwnd
-        sent_ok = True
-        if clean_text:
-            sent_ok = send_text_reply_to_hwnd(target_hwnd, matched_title, clean_text, llm_elapsed=llm_elapsed)
-        if sent_ok and meme_path:
-            time.sleep(random.uniform(0.7, 1.3))
-            _paste_meme_once(target_hwnd, matched_title, meme_path)
-        if sent_ok:
-            recent_bot_replies[chat_username].append(clean_text or reply)
-            now_done = time.time()
-            st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
-            st["last_ts"] = now_done
-            st["msg_count"] = 0
-            if is_group:
-                sticky_until[chat_username] = now_done + STICKY_WINDOW_SEC
+    _send_reply_with_meme(
+        chat_username, chat_name, is_group, candidate_names, reply, llm_elapsed,
+        recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
+    )
 
 
 def _proactive_task(
     chat_username: str,
     chat_name: str,
     candidate_names: List[str],
+    proactive_imgs: List[Path],
+    pending_image_ctx: Dict[str, deque],
     recent_bot_replies: Dict[str, deque],
     proactive_state: Dict[str, Dict],
     sticky_until: Dict[str, float],
@@ -533,23 +561,31 @@ def _proactive_task(
     send_lock,
 ):
     t_llm0 = time.time()
-    reply = maybe_proactive_reply(chat_name)
+    reply = maybe_proactive_reply(chat_name, image_paths=proactive_imgs)
     llm_elapsed = time.time() - t_llm0
     if not reply:
         return
+    if _send_reply_with_meme(
+        chat_username, chat_name, True, candidate_names, reply, llm_elapsed,
+        recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
+    ):
+        if proactive_imgs and chat_username in pending_image_ctx:
+            consumed = set(proactive_imgs)
+            pending_image_ctx[chat_username] = deque(
+                ((p, ts) for p, ts in pending_image_ctx[chat_username] if p not in consumed),
+                maxlen=5,
+            )
+
+
+def _send_alert_to_target(send_lock, target_name: str, msg: str, label: str = "Alert") -> bool:
+    """复用机器人发送锁向已弹出的独立聊天窗口主动推送通知。"""
     with send_lock:
-        refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
-        if not refreshed:
-            return
-        target_hwnd, matched_title = refreshed
-        known_chat_hwnds[chat_username] = target_hwnd
-        if send_text_reply_to_hwnd(target_hwnd, matched_title, reply, llm_elapsed=llm_elapsed):
-            recent_bot_replies[chat_username].append(reply)
-            now_done = time.time()
-            st = proactive_state.setdefault(chat_username, {"last_ts": now_done, "msg_count": 0})
-            st["last_ts"] = now_done
-            st["msg_count"] = 0
-            sticky_until[chat_username] = now_done + STICKY_WINDOW_SEC
+        target = find_chat_hwnd([target_name])
+        if not target:
+            logger.warning("%s skipped: standalone window for '%s' is not open", label, target_name)
+            return False
+        hwnd, title = target
+        return send_text_reply_to_hwnd(hwnd, title, msg)
 
 
 def _check_deepseek_balance_task(send_lock, alert_state: Dict):
@@ -577,19 +613,26 @@ def _check_deepseek_balance_task(send_lock, alert_state: Dict):
             f"（赠送 {bal['granted_balance']:.2f} / 充值 {bal['topped_up_balance']:.2f}），"
             f"已低于警戒线 {BALANCE_ALERT_THRESHOLD:.2f} {cur}，请及时充值。"
         )
-        with send_lock:
-            target = find_chat_hwnd([BALANCE_ALERT_TARGET])
-            if target:
-                hwnd, title = target
-                if send_text_reply_to_hwnd(hwnd, title, msg):
-                    alert_state["last_alert_ts"] = now
-                    alert_state["last_alert_val"] = total
-            else:
-                logger.warning("Balance alert skipped: standalone window for '%s' is not open", BALANCE_ALERT_TARGET)
+        if _send_alert_to_target(send_lock, BALANCE_ALERT_TARGET, msg, label="Balance alert"):
+            alert_state["last_alert_ts"] = now
+            alert_state["last_alert_val"] = total
     except Exception as e:
         logger.debug("Balance monitor task error: %s", e)
     finally:
         alert_state["in_flight"] = False
+
+
+def _check_priceai_task(send_lock, sched_state: Dict):
+    try:
+        state = priceai_monitor.load_state()
+        priceai_monitor.run_check(
+            state,
+            notify_fn=lambda msg: _send_alert_to_target(send_lock, PRICEAI_ALERT_TARGET, msg, label="PriceAI alert"),
+        )
+    except Exception as e:
+        logger.warning("PriceAI monitor task error: %s", e)
+    finally:
+        sched_state["in_flight"] = False
 
 
 def main():
@@ -623,6 +666,7 @@ def main():
     send_lock = threading.Lock()
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="wxbot_worker")
     balance_state: Dict = {"next_check_ts": time.time() + 5.0, "last_alert_ts": 0.0, "last_alert_val": None, "in_flight": False}
+    priceai_state: Dict = {"next_check_ts": time.time() + 15.0, "in_flight": False}
 
     while True:
         try:
@@ -631,6 +675,10 @@ def main():
                 balance_state["in_flight"] = True
                 balance_state["next_check_ts"] = now + BALANCE_CHECK_INTERVAL
                 executor.submit(_check_deepseek_balance_task, send_lock, balance_state)
+            if now >= priceai_state["next_check_ts"] and not priceai_state["in_flight"]:
+                priceai_state["in_flight"] = True
+                priceai_state["next_check_ts"] = now + PRICEAI_CHECK_INTERVAL
+                executor.submit(_check_priceai_task, send_lock, priceai_state)
 
             new_msgs = reader.poll_new_messages()
 
@@ -725,13 +773,18 @@ def main():
                     if PROACTIVE_ENABLED and batch["raw_observer_msgs"] and find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username)):
                         st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
                         st["msg_count"] += len(batch["raw_observer_msgs"])
-                        if st["msg_count"] >= PROACTIVE_MIN_MSGS and (now - st["last_ts"]) >= PROACTIVE_COOLDOWN_SEC:
+                        proactive_imgs = [
+                            p for p, ts in list(pending_image_ctx.get(chat_username, ()))
+                            if (now - ts) <= 900.0 and p.exists()
+                        ][-4:]
+                        min_msgs = min(2, PROACTIVE_MIN_MSGS) if proactive_imgs else PROACTIVE_MIN_MSGS
+                        if st["msg_count"] >= min_msgs and (now - st["last_ts"]) >= PROACTIVE_COOLDOWN_SEC:
                             st["msg_count"] = 0
                             st["last_ts"] = now
                             in_flight_chats.add(chat_username)
                             fut = executor.submit(
                                 _proactive_task,
-                                chat_username, chat_name, candidate_names,
+                                chat_username, chat_name, candidate_names, proactive_imgs, pending_image_ctx,
                                 recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
                             )
                             fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
