@@ -27,6 +27,13 @@ import memory_store
 
 logger = logging.getLogger("wxbot.llm")
 
+
+def _direct_request(method: str, url: str, **kwargs):
+    """绕过 Windows 系统代理与环境变量代理，直连局域网 / 国内官方接口。"""
+    with requests.Session() as s:
+        s.trust_env = False
+        return s.request(method, url, **kwargs)
+
 env_path = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=env_path)
 
@@ -254,7 +261,8 @@ def _ask_gemini_8300(question: str, image_paths: Optional[List[Path]] = None) ->
     img_blocks = _encode_image_blocks(image_paths, chat_name="8300")
     user_payload = (img_blocks + [{"type": "text", "text": question.strip()}]) if img_blocks else question.strip()
     try:
-        resp = requests.post(
+        resp = _direct_request(
+            "POST",
             GEMINI_8300_URL,
             headers={
                 "Authorization": f"Bearer {GEMINI_8300_API_KEY}",
@@ -309,7 +317,8 @@ def _summarize_history(old_summary: str, transcript: str) -> str:
         f"【新增对话】：\n{transcript}"
     )
     try:
-        resp = requests.post(
+        resp = _direct_request(
+            "POST",
             LLM_API_URL,
             headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
             json={
@@ -399,7 +408,7 @@ def _is_8300_available() -> bool:
 
     try:
         health_url = f"{parsed.scheme}://{host}:{port}/health"
-        r = requests.get(health_url, timeout=(0.8, 1.0))
+        r = _direct_request("GET", health_url, timeout=(0.8, 1.0))
         if r.status_code != 200:
             _mark_8300_unhealthy(f"/health HTTP {r.status_code}")
             return False
@@ -439,7 +448,7 @@ def _post_chat_endpoint(
         }
         if step < 3 and tools_schema:
             payload["tools"] = tools_schema
-        resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
+        resp = _direct_request("POST", api_url, headers=headers, json=payload, timeout=req_timeout)
         if resp.status_code != 200:
             logger.error("[%s] LLM API (%s) returned HTTP %d: %s", chat_name, model_name, resp.status_code, resp.text[:300])
             return None
@@ -704,7 +713,8 @@ def get_deepseek_balance() -> Optional[Dict]:
     if not LLM_API_KEY or "deepseek.com" not in (LLM_API_URL or ""):
         return None
     try:
-        resp = requests.get(
+        resp = _direct_request(
+            "GET",
             "https://api.deepseek.com/user/balance",
             headers={"Authorization": f"Bearer {LLM_API_KEY}"},
             timeout=10,

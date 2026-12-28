@@ -771,7 +771,9 @@ class WeChatDBReader:
             return out_path
 
         try:
-            resp = requests.get(url, timeout=8)
+            with requests.Session() as s:
+                s.trust_env = False
+                resp = s.get(url, timeout=8)
             if resp.status_code == 200 and len(resp.content) > 256:
                 return self._save_image_bytes_as_jpeg(resp.content, out_path)
         except Exception as e:
