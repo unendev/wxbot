@@ -147,10 +147,15 @@ def _parse_appmsg_xml(xml_text: str, sub_type: int, self_wxid: str = "") -> Tupl
     des = (appmsg.findtext("des") or "").strip()
     url = (appmsg.findtext("url") or "").strip()
     msg_type_str = (appmsg.findtext("type") or "").strip()
-    effective_sub = sub_type or (int(msg_type_str) if msg_type_str.isdigit() else 0)
+    xml_type = int(msg_type_str) if msg_type_str.isdigit() else 0
+    effective_sub = sub_type or xml_type
 
-    # 文件附件 (sub_type == 6)
-    if effective_sub == 6 and title:
+    # 文件附件（微信 4.x 常见 xml_type=6/74，或含 appattach 且标题带文档扩展名）
+    if title and (
+        xml_type in (6, 74)
+        or effective_sub in (6, 74)
+        or (appmsg.find("appattach") is not None and Path(title).suffix.lower() in _SUPPORTED_DOC_EXTS)
+    ):
         return f"[文件附件] {title}", False, False
 
     # 引用回复 (sub_type == 57)
