@@ -88,8 +88,48 @@ def _extract_at_user_list(source_xml: str) -> List[str]:
     return [u.strip() for u in m.group(1).split(",") if u.strip()]
 
 
+_SUPPORTED_DOC_EXTS = (".docx", ".pdf", ".txt", ".md")
+
+
+def _extract_document_text(file_path: Path, max_chars: int = 6000) -> str:
+    """提取常见文档（.docx / .pdf / .txt / .md）纯文本内容，超长自动截断。"""
+    ext = file_path.suffix.lower()
+    if ext == ".docx":
+        import zipfile
+        with zipfile.ZipFile(file_path) as z:
+            xml_data = z.read("word/document.xml")
+        tree = ET.fromstring(xml_data)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        paras = []
+        for p in tree.findall(".//w:p", ns):
+            txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+            if txt:
+                paras.append(txt)
+        return "\n".join(paras)[:max_chars].strip()
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        reader = PdfReader(str(file_path))
+        chunks = []
+        total = 0
+        for pg in reader.pages:
+            t = (pg.extract_text() or "").strip()
+            if t:
+                chunks.append(t)
+                total += len(t)
+                if total >= max_chars:
+                    break
+        return "\n".join(chunks)[:max_chars].strip()
+    if ext in (".txt", ".md"):
+        for enc in ("utf-8", "utf-8-sig", "gb18030"):
+            try:
+                return file_path.read_text(encoding=enc)[:max_chars].strip()
+            except UnicodeDecodeError:
+                continue
+    return ""
+
+
 def _parse_appmsg_xml(xml_text: str, sub_type: int, self_wxid: str = "") -> Tuple[str, bool, bool]:
-    """解析 local_type 低 32 位为 49 的 XML（引用回复、链接卡片等） -> (text, is_image, quoted_self)"""
+    """解析 local_type 低 32 位为 49 的 XML（引用回复、文件附件、链接卡片等） -> (text, is_image, quoted_self)"""
     xml_clean = xml_text.strip()
     xml_start = xml_clean.find("<msg")
     if xml_start > 0:
@@ -108,6 +148,10 @@ def _parse_appmsg_xml(xml_text: str, sub_type: int, self_wxid: str = "") -> Tupl
     url = (appmsg.findtext("url") or "").strip()
     msg_type_str = (appmsg.findtext("type") or "").strip()
     effective_sub = sub_type or (int(msg_type_str) if msg_type_str.isdigit() else 0)
+
+    # 文件附件 (sub_type == 6)
+    if effective_sub == 6 and title:
+        return f"[文件附件] {title}", False, False
 
     # 引用回复 (sub_type == 57)
     if effective_sub == 57:
@@ -589,6 +633,13 @@ class WeChatDBReader:
             text, is_image, quoted_self = _parse_appmsg_xml(body, high32, self_wxid=self.self_wxid)
             if quoted_self:
                 at_self = True
+            if text.startswith("[文件附件] "):
+                fname = text[len("[文件附件] "):].strip()
+                doc_txt = self._resolve_file_attachment_text(fname)
+                if doc_txt:
+                    text = f"{text}\n【文件内容（前6000字）】：\n{doc_txt}"
+                else:
+                    logger.info("[%s] File attachment '%s' not yet readable from disk", chat_name, fname)
 
         if not text and not is_image:
             return None
@@ -779,6 +830,36 @@ class WeChatDBReader:
         except Exception as e:
             logger.warning("[%s] Sticker download failed: %s", msg.chat_name, e)
         return None
+
+    def _resolve_file_attachment_text(self, filename: str, max_chars: int = 6000) -> str:
+        """在 msg/file 下定位最新落盘的同名附件并提取文本。"""
+        if not filename or not self.account_dir:
+            return ""
+        ext = Path(filename).suffix.lower()
+        if ext not in _SUPPORTED_DOC_EXTS:
+            return ""
+        file_root = self.account_dir / "msg" / "file"
+        if not file_root.exists():
+            return ""
+
+        matched: Optional[Path] = None
+        for attempt in range(4):
+            cands = [p for p in file_root.rglob(filename) if p.is_file() and p.stat().st_size > 0]
+            if cands:
+                matched = max(cands, key=lambda p: p.stat().st_mtime)
+                break
+            if attempt < 3:
+                time.sleep(0.4)
+        if not matched:
+            return ""
+        try:
+            text = _extract_document_text(matched, max_chars=max_chars)
+            if text:
+                logger.info("Extracted %d chars from document attachment '%s'", len(text), matched.name)
+            return text
+        except Exception as e:
+            logger.warning("Failed to extract text from '%s': %s", matched.name, e)
+            return ""
 
     @staticmethod
     def _decode_wxgf_bytes(md, raw_wxgf: bytes) -> Optional[bytes]:
