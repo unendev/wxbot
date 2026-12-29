@@ -486,6 +486,7 @@ def _send_reply_with_meme(
     sticky_until: Dict[str, float],
     known_chat_hwnds: Dict[str, int],
     send_lock,
+    open_sticky: bool = True,
 ) -> bool:
     clean_text, meme_path = _extract_meme_and_text(raw_reply)
     if not clean_text and not meme_path:
@@ -511,7 +512,7 @@ def _send_reply_with_meme(
             st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
             st["last_ts"] = now_done
             st["msg_count"] = 0
-            if is_group:
+            if is_group and open_sticky:
                 sticky_until[chat_username] = now_done + STICKY_WINDOW_SEC
         return sent_ok
 
@@ -568,6 +569,7 @@ def _proactive_task(
     if _send_reply_with_meme(
         chat_username, chat_name, True, candidate_names, reply, llm_elapsed,
         recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
+        open_sticky=False,
     ):
         if proactive_imgs and chat_username in pending_image_ctx:
             consumed = set(proactive_imgs)
