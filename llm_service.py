@@ -107,21 +107,69 @@ TOOLS_SCHEMA = [
 ]
 
 
-_MEME_TAG_RE = re.compile(r"\s*\[表情:([A-Za-z0-9_.\-]+)\]")
+_MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
 _MEMES_INDEX_PATH = Path(__file__).parent / "memes" / "index.json"
 
 
-def _load_meme_menu() -> str:
+def _load_meme_items() -> List[Dict]:
     if not _MEMES_INDEX_PATH.exists():
-        return ""
+        return []
     try:
         items = json.loads(_MEMES_INDEX_PATH.read_text(encoding="utf-8"))
-        if not isinstance(items, list) or not items:
-            return ""
-        lines = [f"- {x['file']}（{x.get('emotion','')}: {x.get('desc','')}）" for x in items if isinstance(x, dict) and x.get("file")]
-        return "\n".join(lines)
+        if not isinstance(items, list):
+            return []
+        return [x for x in items if isinstance(x, dict) and x.get("file")]
     except Exception:
+        return []
+
+
+def _load_meme_menu() -> str:
+    items = _load_meme_items()
+    if not items:
         return ""
+    return "\n".join(f"- {x['file']}（{x.get('emotion','')}: {x.get('desc','')}）" for x in items)
+
+
+def _build_send_meme_tool(chat_name: str) -> Optional[Dict]:
+    if "家庭" in (chat_name or ""):
+        return None
+    files = [x["file"] for x in _load_meme_items()]
+    if not files:
+        return None
+    return {
+        "type": "function",
+        "function": {
+            "name": "send_meme",
+            "description": "在当前回复末尾附带发送 1 张表情包图片（每轮最多调用 1 次）。平时优先可爱猫猫/真猫柴犬/Q版表情，正经知识查询时不调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "enum": files,
+                        "description": "必须从表情包库中选择精确的文件名，如 nacho_05.jpg、heli_04.jpg",
+                    }
+                },
+                "required": ["file"],
+            },
+        },
+    }
+
+
+def _resolve_meme_filename(raw_inner: str) -> Optional[str]:
+    """从脏标签文本（如 'hel 那条“这并非河里”/heli_04'）中安全还原合法文件名。"""
+    if not raw_inner:
+        return None
+    valid = {x["file"] for x in _load_meme_items()}
+    s = raw_inner.strip()
+    if s in valid:
+        return s
+    # 尝试匹配 stem（不带扩展名）或任意包含的合法文件名
+    for fname in valid:
+        stem = Path(fname).stem
+        if fname in s or re.search(rf"(?<![A-Za-z0-9_]){re.escape(stem)}(?![A-Za-z0-9_])", s):
+            return fname
+    return None
 
 
 def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
@@ -134,7 +182,7 @@ def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
         "发图规则：日常聊天、安慰、共情、夸赞或道晚安时，优先选用可爱猫猫、真猫柴犬与Q版表情"
         "（`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）；"
         "只有在非常熟的朋友明显相互玩梗吐槽时才偶尔用 `heli_*` 狗头梗图，严禁发带嘲讽或冒犯意味的图。"
-        "每轮最多在最末尾加 1 个 `[表情:文件名]`；正经知识/客观查询时不发。"
+        "想发图时请优先调用 `send_meme(file)` 工具（每轮最多 1 张），不要在正文里写说明文字或 `[表情:...]`；正经知识/客观查询时不发。"
     )
     return f"\n【可用表情包库】：\n{meme_menu}\n{rule}\n"
 
@@ -449,6 +497,7 @@ def _post_chat_endpoint(
 ) -> Optional[str]:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     working_msgs = list(messages)
+    chosen_meme: Optional[str] = None
 
     for step in range(4):
         payload = {
@@ -466,7 +515,10 @@ def _post_chat_endpoint(
         msg_obj = resp.json()["choices"][0]["message"]
         tool_calls = msg_obj.get("tool_calls") or []
         if not tool_calls or step == 3:
-            return (msg_obj.get("content") or "").strip()
+            text = (msg_obj.get("content") or "").strip()
+            if chosen_meme and not _MEME_TAG_RE.search(text):
+                text = f"{text}\n[表情:{chosen_meme}]".strip()
+            return text
 
         # 保留完整 assistant 消息（兼容 DeepSeek reasoning_content 字段）
         assistant_msg = {
@@ -483,7 +535,21 @@ def _post_chat_endpoint(
             fn_name = fn_info.get("name", "")
             fn_args = fn_info.get("arguments", "{}")
             logger.info("[%s] Tool call -> %s(%s)", chat_name, fn_name, fn_args[:100])
-            result_str = _execute_tool(chat_name, fn_name, fn_args, image_paths=image_paths)
+            if fn_name == "send_meme":
+                try:
+                    req_file = (json.loads(fn_args) or {}).get("file", "")
+                except Exception:
+                    req_file = ""
+                resolved = _resolve_meme_filename(str(req_file))
+                if resolved and not chosen_meme:
+                    chosen_meme = resolved
+                    result_str = f"已排队附带表情包 {resolved}，请直接输出最终简短文字回复（不要再提文件名或标签）。"
+                elif chosen_meme:
+                    result_str = f"本轮已选定表情包 {chosen_meme}，每轮最多 1 张，请直接输出文字回复。"
+                else:
+                    result_str = "表情包文件名无效，请忽略并直接输出文字回复。"
+            else:
+                result_str = _execute_tool(chat_name, fn_name, fn_args, image_paths=image_paths)
             working_msgs.append({
                 "role": "tool",
                 "tool_call_id": tc.get("id", ""),
@@ -493,8 +559,13 @@ def _post_chat_endpoint(
 
 
 def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7, image_paths: Optional[List[Path]] = None) -> str:
+    active_tools = list(TOOLS_SCHEMA)
+    meme_tool = _build_send_meme_tool(chat_name)
+    if meme_tool:
+        active_tools.append(meme_tool)
+
     if GEMINI_8300_PRIMARY and _is_8300_available():
-        std_tools = [t for t in TOOLS_SCHEMA if t.get("type") == "function" and (t.get("function") or {}).get("name") != "ask_gemini_8300"]
+        std_tools = [t for t in active_tools if t.get("type") == "function" and (t.get("function") or {}).get("name") != "ask_gemini_8300"]
         try:
             ans = _post_chat_endpoint(
                 chat_name=chat_name,
@@ -520,7 +591,7 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
         api_key=LLM_API_KEY,
         model_name=LLM_MODEL,
         messages=messages,
-        tools_schema=TOOLS_SCHEMA,
+        tools_schema=active_tools,
         temperature=temperature,
         image_paths=image_paths,
         req_timeout=35,
@@ -667,7 +738,7 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
         extra_rule=(
             "发图规则：群友发图或斗图氛围轻松时，优先选用可爱猫猫、真猫柴犬与Q版表情"
             "（`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）接梗，"
-            "非常熟的朋友明显玩梗吐槽时可偶尔用 `heli_*`。可以在回复末尾加 1 个 `[表情:文件名]`（也可仅回复 1 个 `[表情:文件名]`）。"
+            "非常熟的朋友明显玩梗吐槽时可偶尔用 `heli_*`。想发图时请优先调用 `send_meme(file)` 工具（每轮最多 1 张），不要在正文里写 `[表情:...]`。"
         ),
     )
 

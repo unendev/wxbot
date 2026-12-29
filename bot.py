@@ -459,17 +459,22 @@ PROACTIVE_MIN_MSGS = int(os.getenv("PROACTIVE_MIN_MSGS", "4"))          # 至少
 STICKY_WINDOW_SEC = int(os.getenv("STICKY_WINDOW_SEC", "180"))          # 群聊 @ 一次后保持 3 分钟免 @ 追问窗口
 
 
-_MEME_TAG_RE = re.compile(r"\s*\[表情:([A-Za-z0-9_.\-]+)\]")
+_MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
 _MEMES_DIR = Path(__file__).parent / "memes"
 
 
 def _extract_meme_and_text(raw_reply: str) -> Tuple[str, Optional[Path]]:
-    m = _MEME_TAG_RE.search(raw_reply or "")
+    from llm_service import _resolve_meme_filename
+
     meme_path = None
-    if m:
-        cand = (_MEMES_DIR / m.group(1)).resolve()
-        if cand.parent == _MEMES_DIR.resolve() and cand.exists():
-            meme_path = cand
+    for m in _MEME_TAG_RE.finditer(raw_reply or ""):
+        if meme_path:
+            break
+        resolved = _resolve_meme_filename(m.group(1))
+        if resolved:
+            cand = (_MEMES_DIR / resolved).resolve()
+            if cand.parent == _MEMES_DIR.resolve() and cand.exists():
+                meme_path = cand
     clean_text = _MEME_TAG_RE.sub("", raw_reply or "").strip()
     return clean_text, meme_path
 
