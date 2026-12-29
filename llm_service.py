@@ -45,18 +45,29 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
 
-GEMINI_8300_URL = os.getenv(
+GEMINI_PRIMARY_URL = os.getenv(
     "GEMINI_PRIMARY_URL",
     os.getenv("GEMINI_8300_URL", "http://192.168.50.193:7860/v1/chat/completions"),
 ).strip()
-GEMINI_8300_API_KEY = os.getenv("GEMINI_8300_API_KEY", "sk-geminixxxxx").strip()
-GEMINI_8300_MODEL = os.getenv("GEMINI_8300_MODEL", "gemini-4-hydrogen").strip()
-GEMINI_8300_PRIMARY = os.getenv("GEMINI_8300_PRIMARY", "true").strip().lower() in ("1", "true", "yes", "on")
-GEMINI_8300_PROXY_PORT = int(os.getenv("GEMINI_8300_PROXY_PORT", "7897"))
-GEMINI_PRIMARY_PORT = urlparse(GEMINI_8300_URL).port or 7860
+GEMINI_PRIMARY_API_KEY = os.getenv(
+    "GEMINI_PRIMARY_API_KEY",
+    os.getenv("GEMINI_8300_API_KEY", "sk-geminixxxxx"),
+).strip()
+GEMINI_PRIMARY_MODEL = os.getenv(
+    "GEMINI_PRIMARY_MODEL",
+    os.getenv("GEMINI_8300_MODEL", "gemini-4-hydrogen"),
+).strip()
+GEMINI_PRIMARY_ENABLED = os.getenv(
+    "GEMINI_PRIMARY_ENABLED",
+    os.getenv("GEMINI_8300_PRIMARY", "true"),
+).strip().lower() in ("1", "true", "yes", "on")
+GEMINI_PRIMARY_PROXY_PORT = int(
+    os.getenv("GEMINI_PRIMARY_PROXY_PORT", os.getenv("GEMINI_8300_PROXY_PORT", "7897"))
+)
+GEMINI_PRIMARY_PORT = urlparse(GEMINI_PRIMARY_URL).port or 7860
 
-_8300_state = {"healthy_until": 0.0, "cooldown_until": 0.0}
-_8300_lock = threading.Lock()
+_gemini_state = {"healthy_until": 0.0, "cooldown_until": 0.0}
+_gemini_lock = threading.Lock()
 
 MAX_HISTORY_TURNS = 30
 MAX_HISTORY_IMAGE_TURNS = 4
@@ -97,8 +108,8 @@ TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
-            "name": "ask_gemini_8300",
-            "description": "向免费外挂的 Gemini 模型（8300 端口）咨询知识类、科普、历史文化、游戏机制、营养搭配、识图辨物或跨领域复杂问题；若本轮对话附带了图片，工具会自动把图片一并传给 Gemini 联合分析。日常闲聊、玩梗、打招呼不要调用。",
+            "name": "ask_gemini",
+            "description": "向免费外挂的 Gemini 模型咨询知识类、科普、历史文化、游戏机制、营养搭配、识图辨物或跨领域复杂问题；若本轮对话附带了图片，工具会自动把图片一并传给 Gemini 联合分析。日常闲聊、玩梗、打招呼不要调用。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -307,21 +318,21 @@ def _encode_image_blocks(image_paths: Optional[List[Path]], chat_name: str = "wx
     return blocks
 
 
-def _ask_gemini_8300(question: str, image_paths: Optional[List[Path]] = None) -> str:
-    if not GEMINI_8300_URL or not (question or "").strip():
-        return "8300 外挂模型未配置或问题为空，请直接回答。"
-    img_blocks = _encode_image_blocks(image_paths, chat_name="8300")
+def _ask_gemini(question: str, image_paths: Optional[List[Path]] = None) -> str:
+    if not GEMINI_PRIMARY_URL or not (question or "").strip():
+        return "Gemini 外挂模型未配置或问题为空，请直接回答。"
+    img_blocks = _encode_image_blocks(image_paths, chat_name="Gemini")
     user_payload = (img_blocks + [{"type": "text", "text": question.strip()}]) if img_blocks else question.strip()
     try:
         resp = _direct_request(
             "POST",
-            GEMINI_8300_URL,
+            GEMINI_PRIMARY_URL,
             headers={
-                "Authorization": f"Bearer {GEMINI_8300_API_KEY}",
+                "Authorization": f"Bearer {GEMINI_PRIMARY_API_KEY}",
                 "Content-Type": "application/json",
             },
             json={
-                "model": GEMINI_8300_MODEL,
+                "model": GEMINI_PRIMARY_MODEL,
                 "messages": [
                     {"role": "system", "content": "请用简洁、准确、客观的中文直接给出核心知识点和结论（控制在 300 字以内）。"},
                     {"role": "user", "content": user_payload},
@@ -334,10 +345,10 @@ def _ask_gemini_8300(question: str, image_paths: Optional[List[Path]] = None) ->
             ans = (resp.json()["choices"][0]["message"].get("content") or "").strip()
             if ans:
                 return ans[:1500]
-        return f"8300 外挂模型返回状态 {resp.status_code}，请直接结合自身知识或联网搜索回答。"
+        return f"Gemini 外挂模型返回状态 {resp.status_code}，请直接结合自身知识或联网搜索回答。"
     except Exception as e:
-        logger.debug("ask_gemini_8300 fallback (%s)", e)
-        return "8300 外挂模型当前离线或连接超时，请直接结合自身知识或联网搜索回答。"
+        logger.debug("ask_gemini fallback (%s)", e)
+        return "Gemini 外挂模型当前离线或连接超时，请直接结合自身知识或联网搜索回答。"
 
 
 def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Optional[List[Path]] = None) -> str:
@@ -350,8 +361,8 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Opti
         return memory_store.search_memory(chat_name, args.get("query", ""))
     if fn_name == "update_group_note":
         return memory_store.save_group_note(chat_name, args.get("content", ""))
-    if fn_name == "ask_gemini_8300":
-        return _ask_gemini_8300(args.get("question", ""), image_paths=image_paths)
+    if fn_name == "ask_gemini":
+        return _ask_gemini(args.get("question", ""), image_paths=image_paths)
     return f"未知工具: {fn_name}"
 
 
@@ -427,7 +438,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "1. 简明扼要，直击本质，日常交流控制在 50~100 字以内，不用客套开场白；严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有用户明确要求详析或写代码时按需展开。\n"
             "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
             "3. 遇到时事、新发布的产品/模型、天气、汇率或你不确定的实时事实时，必须主动利用实时联网搜索核实后再答，严禁凭旧记忆瞎猜。\n"
-            "4. 遇到知识类、科普、历史文化、游戏机制、技术原理或需要结合图片判断营养/辨物/细节的问题时，可主动调用 `ask_gemini_8300` 向外挂 Gemini 模型取经比对（当前轮图片会自动同步给它），取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
+            "4. 遇到知识类、科普、历史文化、游戏机制、技术原理或需要结合图片判断营养/辨物/细节的问题时，若当前环境提供了 `ask_gemini` 工具可调用取经比对（当前轮图片会自动同步给它），取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
             "5. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
             f"{meme_block}"
             f"{note_block}"
@@ -436,55 +447,55 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     }
 
 
-def _mark_8300_unhealthy(reason: str = ""):
-    with _8300_lock:
-        _8300_state["healthy_until"] = 0.0
-        _8300_state["cooldown_until"] = time.time() + 120.0
+def _mark_gemini_unhealthy(reason: str = ""):
+    with _gemini_lock:
+        _gemini_state["healthy_until"] = 0.0
+        _gemini_state["cooldown_until"] = time.time() + 120.0
     if reason:
-        logger.warning("8300 marked unhealthy for 120s (%s), falling back to DeepSeek", reason)
+        logger.warning("Gemini-%d marked unhealthy for 120s (%s), falling back to DeepSeek", GEMINI_PRIMARY_PORT, reason)
 
 
-def _is_8300_available() -> bool:
-    if not GEMINI_8300_URL:
+def _is_gemini_available() -> bool:
+    if not GEMINI_PRIMARY_URL:
         return False
     now = time.time()
-    with _8300_lock:
-        if now < _8300_state["cooldown_until"]:
+    with _gemini_lock:
+        if now < _gemini_state["cooldown_until"]:
             return False
-        if now < _8300_state["healthy_until"]:
+        if now < _gemini_state["healthy_until"]:
             return True
 
-    parsed = urlparse(GEMINI_8300_URL)
+    parsed = urlparse(GEMINI_PRIMARY_URL)
     host = parsed.hostname
-    port = parsed.port or 8300
+    port = parsed.port or GEMINI_PRIMARY_PORT
     if not host:
         return False
 
-    if GEMINI_8300_PROXY_PORT > 0:
+    if GEMINI_PRIMARY_PROXY_PORT > 0:
         try:
-            with socket.create_connection((host, GEMINI_8300_PROXY_PORT), timeout=0.6):
+            with socket.create_connection((host, GEMINI_PRIMARY_PROXY_PORT), timeout=0.6):
                 pass
         except Exception as e:
-            _mark_8300_unhealthy(f"proxy {host}:{GEMINI_8300_PROXY_PORT} unreachable: {e}")
+            _mark_gemini_unhealthy(f"proxy {host}:{GEMINI_PRIMARY_PROXY_PORT} unreachable: {e}")
             return False
 
     try:
         health_url = f"{parsed.scheme}://{host}:{port}/health"
         r = _direct_request("GET", health_url, timeout=(0.8, 1.0))
         if r.status_code != 200:
-            _mark_8300_unhealthy(f"/health HTTP {r.status_code}")
+            _mark_gemini_unhealthy(f"/health HTTP {r.status_code}")
             return False
         info = r.json()
         pool = info.get("accountPool") or {}
         if isinstance(pool, dict) and "available" in pool and int(pool.get("available") or 0) <= 0:
-            _mark_8300_unhealthy("no available accounts in 8300 pool")
+            _mark_gemini_unhealthy(f"no available accounts in Gemini-{port} pool")
             return False
     except Exception as e:
-        _mark_8300_unhealthy(f"/health check failed: {e}")
+        _mark_gemini_unhealthy(f"/health check failed: {e}")
         return False
 
-    with _8300_lock:
-        _8300_state["healthy_until"] = time.time() + 15.0
+    with _gemini_lock:
+        _gemini_state["healthy_until"] = time.time() + 15.0
     return True
 
 
@@ -568,14 +579,14 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
     if meme_tool:
         active_tools.append(meme_tool)
 
-    if GEMINI_8300_PRIMARY and _is_8300_available():
-        std_tools = [t for t in active_tools if t.get("type") == "function" and (t.get("function") or {}).get("name") != "ask_gemini_8300"]
+    if GEMINI_PRIMARY_ENABLED and _is_gemini_available():
+        std_tools = [t for t in active_tools if t.get("type") == "function" and (t.get("function") or {}).get("name") != "ask_gemini"]
         try:
             ans = _post_chat_endpoint(
                 chat_name=chat_name,
-                api_url=GEMINI_8300_URL,
-                api_key=GEMINI_8300_API_KEY,
-                model_name=GEMINI_8300_MODEL,
+                api_url=GEMINI_PRIMARY_URL,
+                api_key=GEMINI_PRIMARY_API_KEY,
+                model_name=GEMINI_PRIMARY_MODEL,
                 messages=messages,
                 tools_schema=std_tools,
                 temperature=temperature,
@@ -583,11 +594,11 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
                 req_timeout=(2.5, 18),
             )
             if ans:
-                logger.info("[%s] Answered via Gemini-%d (%s)", chat_name, GEMINI_PRIMARY_PORT, GEMINI_8300_MODEL)
+                logger.info("[%s] Answered via Gemini-%d (%s)", chat_name, GEMINI_PRIMARY_PORT, GEMINI_PRIMARY_MODEL)
                 return ans
-            _mark_8300_unhealthy("empty or error response")
+            _mark_gemini_unhealthy("empty or error response")
         except Exception as e:
-            _mark_8300_unhealthy(str(e))
+            _mark_gemini_unhealthy(str(e))
 
     ans = _post_chat_endpoint(
         chat_name=chat_name,
