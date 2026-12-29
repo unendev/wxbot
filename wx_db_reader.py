@@ -215,6 +215,7 @@ class WeChatDBReader:
         self._snap_dir.mkdir(parents=True, exist_ok=True)
         self._img_cache_dir = Path(tempfile.gettempdir()) / "wxbot_img_cache"
         self._img_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._claimed_dats: Dict[str, Tuple[int, float]] = {}
         self.image_aes_key: str = ""
         self.image_xor_key: Optional[int] = None
         self._media_dl = None
@@ -687,6 +688,10 @@ class WeChatDBReader:
             rgb.save(out_path, format="JPEG", quality=92)
         return out_path if out_path.exists() else None
 
+    def _dat_base_key(self, chat_md5: str, p: Path) -> str:
+        stem = p.stem[:-2] if p.stem.endswith("_t") else p.stem
+        return f"{chat_md5}:{stem}"
+
     def _find_dat_for_message(self, msg: InboundMessage) -> Optional[Path]:
         if not self.account_dir:
             return None
@@ -696,10 +701,16 @@ class WeChatDBReader:
         if not img_dir.exists():
             return None
 
+        now_ts = time.time()
+        # 清理 10 分钟前的认领记录
+        if len(self._claimed_dats) > 200:
+            self._claimed_dats = {k: v for k, v in self._claimed_dats.items() if (now_ts - v[1]) <= 600.0}
+
         # 1. 精确文件名匹配 (<local_id>_<create_time>.dat 或 _t.dat)
         exact_prefix = f"{msg.local_id}_{msg.create_time}"
         for cand in (img_dir / f"{exact_prefix}.dat", img_dir / f"{exact_prefix}_t.dat"):
             if cand.exists() and cand.stat().st_size > 64:
+                self._claimed_dats[self._dat_base_key(chat_md5, cand)] = (msg.local_id, now_ts)
                 return cand
 
         # 2. 按 XML 中的 md5 属性匹配
@@ -708,17 +719,27 @@ class WeChatDBReader:
             md5_hex = m_md5.group(1).lower()
             for cand in (img_dir / f"{md5_hex}.dat", img_dir / f"{md5_hex}_t.dat"):
                 if cand.exists() and cand.stat().st_size > 64:
+                    self._claimed_dats[self._dat_base_key(chat_md5, cand)] = (msg.local_id, now_ts)
                     return cand
 
-        # 3. 按时间窗口匹配该会话目录下新落盘的 .dat (优先非 _t 缩略图)
-        all_dats = [
-            p for p in img_dir.glob("*.dat")
-            if abs(p.stat().st_mtime - (msg.create_time or time.time())) <= 45 and p.stat().st_size > 64
-        ]
+        # 3. 按时间窗口匹配该会话目录下新落盘且未被其他消息认领的 .dat (优先非 _t 原图)
+        target_ts = msg.create_time or now_ts
+        all_dats = []
+        for p in img_dir.glob("*.dat"):
+            if p.stat().st_size <= 64:
+                continue
+            if abs(p.stat().st_mtime - target_ts) > 45:
+                continue
+            owner = self._claimed_dats.get(self._dat_base_key(chat_md5, p))
+            if owner and owner[0] != msg.local_id:
+                continue
+            all_dats.append(p)
         if not all_dats:
             return None
-        all_dats.sort(key=lambda p: (p.stem.endswith("_t"), -p.stat().st_mtime))
-        return all_dats[0]
+        all_dats.sort(key=lambda p: (p.stem.endswith("_t"), abs(p.stat().st_mtime - target_ts)))
+        chosen = all_dats[0]
+        self._claimed_dats[self._dat_base_key(chat_md5, chosen)] = (msg.local_id, now_ts)
+        return chosen
 
     def resolve_message_image(self, msg: InboundMessage) -> Optional[Path]:
         """静默提取图片 (.dat 解密)、视频 (mp4 抽帧拼接 / 封面兜底) 或表情包 (cdnurl 首帧)"""
