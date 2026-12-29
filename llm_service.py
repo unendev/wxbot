@@ -45,11 +45,15 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
 
-GEMINI_8300_URL = os.getenv("GEMINI_8300_URL", "http://192.168.50.193:8300/v1/chat/completions").strip()
+GEMINI_8300_URL = os.getenv(
+    "GEMINI_PRIMARY_URL",
+    os.getenv("GEMINI_8300_URL", "http://192.168.50.193:7860/v1/chat/completions"),
+).strip()
 GEMINI_8300_API_KEY = os.getenv("GEMINI_8300_API_KEY", "sk-geminixxxxx").strip()
 GEMINI_8300_MODEL = os.getenv("GEMINI_8300_MODEL", "gemini-4-hydrogen").strip()
 GEMINI_8300_PRIMARY = os.getenv("GEMINI_8300_PRIMARY", "true").strip().lower() in ("1", "true", "yes", "on")
 GEMINI_8300_PROXY_PORT = int(os.getenv("GEMINI_8300_PROXY_PORT", "7897"))
+GEMINI_PRIMARY_PORT = urlparse(GEMINI_8300_URL).port or 7860
 
 _8300_state = {"healthy_until": 0.0, "cooldown_until": 0.0}
 _8300_lock = threading.Lock()
@@ -576,10 +580,10 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
                 tools_schema=std_tools,
                 temperature=temperature,
                 image_paths=image_paths,
-                req_timeout=(2.5, 12),
+                req_timeout=(2.5, 18),
             )
             if ans:
-                logger.info("[%s] Answered via Gemini-8300 (%s)", chat_name, GEMINI_8300_MODEL)
+                logger.info("[%s] Answered via Gemini-%d (%s)", chat_name, GEMINI_PRIMARY_PORT, GEMINI_8300_MODEL)
                 return ans
             _mark_8300_unhealthy("empty or error response")
         except Exception as e:
