@@ -91,9 +91,11 @@ def _extract_at_user_list(source_xml: str) -> List[str]:
 _SUPPORTED_DOC_EXTS = (".docx", ".pdf", ".txt", ".md")
 
 
-def _extract_document_text(file_path: Path, max_chars: int = 6000) -> str:
-    """提取常见文档（.docx / .pdf / .txt / .md）纯文本内容，超长自动截断。"""
+def _extract_document_text(file_path: Path, max_chars: int = 6000, offset: int = 0) -> str:
+    """提取常见文档（.docx / .pdf / .txt / .md）纯文本内容，支持 offset 分段与长度截断。"""
     ext = file_path.suffix.lower()
+    start = max(0, int(offset or 0))
+    end = start + max_chars
     if ext == ".docx":
         import zipfile
         with zipfile.ZipFile(file_path) as z:
@@ -105,7 +107,7 @@ def _extract_document_text(file_path: Path, max_chars: int = 6000) -> str:
             txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
             if txt:
                 paras.append(txt)
-        return "\n".join(paras)[:max_chars].strip()
+        return "\n".join(paras)[start:end].strip()
     if ext == ".pdf":
         from pypdf import PdfReader
         reader = PdfReader(str(file_path))
@@ -116,13 +118,13 @@ def _extract_document_text(file_path: Path, max_chars: int = 6000) -> str:
             if t:
                 chunks.append(t)
                 total += len(t)
-                if total >= max_chars:
+                if total >= end:
                     break
-        return "\n".join(chunks)[:max_chars].strip()
+        return "\n".join(chunks)[start:end].strip()
     if ext in (".txt", ".md"):
         for enc in ("utf-8", "utf-8-sig", "gb18030"):
             try:
-                return file_path.read_text(encoding=enc)[:max_chars].strip()
+                return file_path.read_text(encoding=enc)[start:end].strip()
             except UnicodeDecodeError:
                 continue
     return ""

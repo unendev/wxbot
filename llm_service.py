@@ -108,6 +108,21 @@ TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "search_files",
+            "description": "搜索或分页读取微信本地已接收的文档附件（.docx / .pdf / .txt / .md）。不传 filename 时列出/按关键词筛选文件列表；传入 filename 时读取对应文件正文（支持 offset 分段续读超过 6000 字的内容）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "按文件名关键词筛选（可选）"},
+                    "filename": {"type": "string", "description": "要读取正文的文件名（可选）"},
+                    "offset": {"type": "integer", "description": "读取起始字符偏移量，默认 0，用于续读长文件"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ask_gemini",
             "description": "向免费外挂的 Gemini 模型咨询知识类、科普、历史文化、游戏机制、营养搭配、识图辨物或跨领域复杂问题；若本轮对话附带了图片，工具会自动把图片一并传给 Gemini 联合分析。日常闲聊、玩梗、打招呼不要调用。",
             "parameters": {
@@ -351,6 +366,50 @@ def _ask_gemini(question: str, image_paths: Optional[List[Path]] = None) -> str:
         return "Gemini 外挂模型当前离线或连接超时，请直接结合自身知识或联网搜索回答。"
 
 
+def _search_local_files(query: str = "", filename: str = "", offset: int = 0) -> str:
+    """检索并分段读取微信本地 msg/file 下的文档附件。"""
+    from wx_db_reader import _SUPPORTED_DOC_EXTS, _extract_document_text
+
+    roots = list((Path.home() / "xwechat_files").glob("*/msg/file"))
+    if not roots:
+        return "未找到微信本地文件目录（msg/file）。"
+
+    all_files: List[Path] = []
+    for root in roots:
+        for p in root.rglob("*"):
+            if p.is_file() and p.suffix.lower() in _SUPPORTED_DOC_EXTS and p.stat().st_size > 0:
+                all_files.append(p)
+    all_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    target_name = (filename or "").strip()
+    if target_name:
+        exact = [p for p in all_files if p.name == target_name]
+        matched = exact or [p for p in all_files if target_name.lower() in p.name.lower()]
+        if not matched:
+            return f"未找到匹配文件：{target_name}"
+        fp = matched[0]
+        try:
+            start = max(0, int(offset or 0))
+            chunk = _extract_document_text(fp, max_chars=3000, offset=start)
+            if not chunk:
+                return f"文件 '{fp.name}' 在偏移 {start} 处已无更多文字。"
+            return f"【文件：{fp.name}（offset={start}，返回 {len(chunk)} 字）】：\n{chunk}"
+        except Exception as e:
+            return f"读取文件 '{fp.name}' 失败：{e}"
+
+    kw = (query or "").strip().lower()
+    listed = [p for p in all_files if not kw or kw in p.name.lower()][:20]
+    if not listed:
+        return f"未找到文件名包含 '{query}' 的文档。"
+    lines = []
+    for p in listed:
+        st = p.stat()
+        dt = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+        kb = max(1, round(st.st_size / 1024))
+        lines.append(f"- {p.name} ({kb}KB, {dt})")
+    return "找到以下本地文档：\n" + "\n".join(lines)
+
+
 def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Optional[List[Path]] = None) -> str:
     try:
         args = json.loads(args_raw) if args_raw else {}
@@ -359,6 +418,12 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Opti
 
     if fn_name == "search_memory":
         return memory_store.search_memory(chat_name, args.get("query", ""))
+    if fn_name == "search_files":
+        return _search_local_files(
+            query=str(args.get("query") or ""),
+            filename=str(args.get("filename") or ""),
+            offset=int(args.get("offset") or 0),
+        )
     if fn_name == "update_group_note":
         return memory_store.save_group_note(chat_name, args.get("content", ""))
     if fn_name == "ask_gemini":
@@ -439,7 +504,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
             "3. 遇到时事、新发布的产品/模型、天气、汇率或你不确定的实时事实时，必须主动利用实时联网搜索核实后再答，严禁凭旧记忆瞎猜。\n"
             "4. 遇到知识类、科普、历史文化、游戏机制、技术原理或需要结合图片判断营养/辨物/细节的问题时，若当前环境提供了 `ask_gemini` 工具可调用取经比对（当前轮图片会自动同步给它），取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
-            "5. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
+            "5. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要查找或续读以前发过的 Word/PDF/TXT/MD 文件时，可调用 `search_files`；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
             f"{meme_block}"
             f"{note_block}"
             f"{memory_block}"
