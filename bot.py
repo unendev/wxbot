@@ -674,7 +674,37 @@ def _check_priceai_task(send_lock, sched_state: Dict):
         sched_state["in_flight"] = False
 
 
+_INSTANCE_MUTEX = None
+
+
+def _acquire_single_instance_mutex() -> bool:
+    """获取 Windows 命名互斥锁，防止计划任务与手动启动重叠导致双开抢窗口。"""
+    global _INSTANCE_MUTEX
+    if sys.platform != "win32":
+        return True
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        handle = k32.CreateMutexW(None, False, "Local\\WxBot_SingleInstance_Mutex")
+        err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _INSTANCE_MUTEX = handle
+        return True
+    except Exception as e:
+        logger.debug("Single-instance mutex skipped: %s", e)
+        return True
+
+
 def main():
+    if not _acquire_single_instance_mutex():
+        logger.warning("Another wxbot instance is already running, exiting duplicate process.")
+        return
+
     logger.info("Initializing WeChat Bot (SQLCipher DB + WebSearch + LongTermMemory + FastSender)")
     logger.info(
         "Private Targets: %s | Proactive Watering: %s (cooldown=%ds, min_msgs=%d)",

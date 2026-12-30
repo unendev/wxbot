@@ -397,6 +397,8 @@ def _encode_image_blocks(image_paths: Optional[List[Path]], chat_name: str = "wx
 def _ask_gemini(question: str, image_paths: Optional[List[Path]] = None) -> str:
     if not GEMINI_PRIMARY_URL or not (question or "").strip():
         return "Gemini 外挂模型未配置或问题为空，请直接回答。"
+    if not _is_gemini_available():
+        return "Gemini 外挂模型当前离线或处于冷却期，请直接结合自身知识或联网搜索回答。"
     img_blocks = _encode_image_blocks(image_paths, chat_name="Gemini")
     user_payload = (img_blocks + [{"type": "text", "text": question.strip()}]) if img_blocks else question.strip()
     try:
@@ -433,7 +435,7 @@ def _search_local_files(chat_name: str, query: str = "", filename: str = "", off
     if not allowed_names:
         return "当前会话暂无已接收的本地文档附件。"
 
-    from wx_db_reader import _SUPPORTED_DOC_EXTS, _extract_document_text
+    from wx_db_reader import _SUPPORTED_DOC_EXTS, _extract_document_text, match_same_doc_name
 
     roots = list((Path.home() / "xwechat_files").glob("*/msg/file"))
     if not roots:
@@ -444,16 +446,16 @@ def _search_local_files(chat_name: str, query: str = "", filename: str = "", off
         for p in root.rglob("*"):
             if (
                 p.is_file()
-                and p.name in allowed_names
                 and p.suffix.lower() in _SUPPORTED_DOC_EXTS
                 and p.stat().st_size > 0
+                and any(match_same_doc_name(p.name, an) for an in allowed_names)
             ):
                 all_files.append(p)
     all_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
     target_name = (filename or "").strip()
     if target_name:
-        exact = [p for p in all_files if p.name == target_name]
+        exact = [p for p in all_files if match_same_doc_name(p.name, target_name)]
         matched = exact or [p for p in all_files if target_name.lower() in p.name.lower()]
         if not matched:
             return f"当前会话未找到匹配文件：{target_name}"

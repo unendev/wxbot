@@ -91,6 +91,18 @@ def _extract_at_user_list(source_xml: str) -> List[str]:
 _SUPPORTED_DOC_EXTS = (".docx", ".pdf", ".txt", ".md")
 
 
+def match_same_doc_name(disk_name: str, logical_name: str) -> bool:
+    """匹配同名文件及微信重名自动加后缀版本（如 报价.docx 匹配 报价.docx / 报价(1).docx / 报价(2).docx）。"""
+    if not disk_name or not logical_name:
+        return False
+    if disk_name == logical_name:
+        return True
+    dp, lp = Path(disk_name), Path(logical_name)
+    if dp.suffix.lower() != lp.suffix.lower():
+        return False
+    return bool(re.fullmatch(rf"{re.escape(lp.stem)}(?:\(\d+\))?", dp.stem))
+
+
 def _extract_document_text(file_path: Path, max_chars: int = 6000, offset: int = 0) -> str:
     """提取常见文档（.docx / .pdf / .txt / .md）纯文本内容，支持 offset 分段与长度截断。"""
     ext = file_path.suffix.lower()
@@ -644,7 +656,7 @@ class WeChatDBReader:
                 at_self = True
             if text.startswith("[文件附件] "):
                 fname = text[len("[文件附件] "):].strip()
-                doc_txt = self._resolve_file_attachment_text(fname)
+                doc_txt = self._resolve_file_attachment_text(fname, msg_ts=create_time)
                 if doc_txt:
                     text = f"{text}\n【文件内容（前6000字）】：\n{doc_txt}"
                 else:
@@ -860,8 +872,8 @@ class WeChatDBReader:
             logger.warning("[%s] Sticker download failed: %s", msg.chat_name, e)
         return None
 
-    def _resolve_file_attachment_text(self, filename: str, max_chars: int = 6000) -> str:
-        """在 msg/file 下定位最新落盘的同名附件并提取文本。"""
+    def _resolve_file_attachment_text(self, filename: str, msg_ts: int = 0, max_chars: int = 6000) -> str:
+        """在 msg/file 下定位最新落盘的同名附件（兼容重名 (1)/(2) 后缀）并提取文本。"""
         if not filename or not self.account_dir:
             return ""
         ext = Path(filename).suffix.lower()
@@ -875,11 +887,14 @@ class WeChatDBReader:
         for attempt in range(4):
             cands = [
                 p for p in file_root.rglob("*")
-                if p.is_file() and p.name == filename and p.stat().st_size > 0
+                if p.is_file() and match_same_doc_name(p.name, filename) and p.stat().st_size > 0
             ]
             if cands:
-                matched = max(cands, key=lambda p: p.stat().st_mtime)
-                break
+                newest = max(cands, key=lambda p: p.stat().st_mtime)
+                matched = newest
+                # 若命中刚刚落盘的新文件则立即返回；若仅看到旧版本则短暂等待微信写入 (1) 新版
+                if not msg_ts or newest.stat().st_mtime >= (msg_ts - 10):
+                    break
             if attempt < 3:
                 time.sleep(0.4)
         if not matched:
