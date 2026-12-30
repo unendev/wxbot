@@ -65,8 +65,31 @@ def init_memory_db():
                     last_summarized_id INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS chat_files (
+                    chat_name TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    PRIMARY KEY (chat_name, filename)
+                );
+                CREATE INDEX IF NOT EXISTS idx_chat_files_ts ON chat_files(chat_name, ts DESC);
                 """
             )
+            # 一次性将历史消息日志里的 [文件附件] 回填进会话文件隔离表（幂等）
+            rows = conn.execute(
+                "SELECT chat_name, content, ts FROM messages_log WHERE content LIKE '%[文件附件] %'"
+            ).fetchall()
+            for cname, content, ts in rows:
+                for line in (content or "").splitlines():
+                    idx = line.find("[文件附件] ")
+                    if idx >= 0:
+                        fname = line[idx + len("[文件附件] "):].strip()
+                        if fname:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO chat_files (chat_name, filename, ts) VALUES (?, ?, ?)",
+                                (cname, fname, int(ts or 0)),
+                            )
+                        break
             conn.commit()
         finally:
             conn.close()
@@ -201,8 +224,46 @@ def save_group_note(chat_name: str, content: str) -> str:
         return f"档案写入失败: {e}"
 
 
+def record_chat_file(chat_name: str, filename: str) -> None:
+    """记录某会话接收到的文档附件名，用于 search_files 会话级隔离。"""
+    if not chat_name or not (filename or "").strip():
+        return
+    now = int(time.time())
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            conn.execute(
+                """
+                INSERT INTO chat_files (chat_name, filename, ts) VALUES (?, ?, ?)
+                ON CONFLICT(chat_name, filename) DO UPDATE SET ts = excluded.ts
+                """,
+                (chat_name, filename.strip(), now),
+            )
+            conn.commit()
+        except Exception as e:
+            logger.warning("record_chat_file error: %s", e)
+        finally:
+            conn.close()
+
+
+def list_chat_files(chat_name: str) -> List[str]:
+    """返回该会话历史接收过的文档文件名（按时间倒序）。"""
+    if not chat_name:
+        return []
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT filename FROM chat_files WHERE chat_name = ? ORDER BY ts DESC",
+                (chat_name,),
+            ).fetchall()
+            return [r[0] for r in rows if r and r[0]]
+        finally:
+            conn.close()
+
+
 def rename_chat_memory(old_name: str, new_name: str):
-    """群聊/联系人改名时同步迁移 SQLite 记忆与 group_notes Markdown 档案"""
+    """群聊/联系人改名时同步迁移 SQLite 记忆、会话文件索引与 group_notes Markdown 档案"""
     if not old_name or not new_name or old_name == new_name:
         return
     with _db_lock:
@@ -212,6 +273,12 @@ def rename_chat_memory(old_name: str, new_name: str):
             existing_new = conn.execute("SELECT 1 FROM chat_summaries WHERE chat_name = ?", (new_name,)).fetchone()
             if not existing_new:
                 conn.execute("UPDATE chat_summaries SET chat_name = ? WHERE chat_name = ?", (new_name, old_name))
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_files (chat_name, filename, ts) "
+                "SELECT ?, filename, ts FROM chat_files WHERE chat_name = ?",
+                (new_name, old_name),
+            )
+            conn.execute("DELETE FROM chat_files WHERE chat_name = ?", (old_name,))
             conn.commit()
         except Exception as e:
             logger.warning("rename_chat_memory DB migration error (%s -> %s): %s", old_name, new_name, e)

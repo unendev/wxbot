@@ -26,13 +26,17 @@ from dotenv import load_dotenv
 import memory_store
 
 logger = logging.getLogger("wxbot.llm")
+_http_tls = threading.local()
 
 
 def _direct_request(method: str, url: str, **kwargs):
-    """绕过 Windows 系统代理与环境变量代理，直连局域网 / 国内官方接口。"""
-    with requests.Session() as s:
-        s.trust_env = False
-        return s.request(method, url, **kwargs)
+    """线程局部复用连接池，绕过 Windows 系统代理与环境变量代理直连局域网 / 国内官方接口。"""
+    sess = getattr(_http_tls, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.trust_env = False
+        _http_tls.session = sess
+    return sess.request(method, url, **kwargs)
 
 env_path = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=env_path)
@@ -41,9 +45,6 @@ LLM_API_URL = os.getenv("LLM_API_URL", "").strip()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-flash").strip()
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
 
 GEMINI_PRIMARY_URL = os.getenv(
     "GEMINI_PRIMARY_URL",
@@ -137,11 +138,19 @@ TOOLS_SCHEMA = [
 ]
 
 
-_MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
+MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
+_MEME_TAG_RE = MEME_TAG_RE
 _MEMES_INDEX_PATH = Path(__file__).parent / "memes" / "index.json"
+_memes_cache: Dict = {"sig": None, "items": []}
+_memes_cache_lock = threading.Lock()
 MEME_COOLDOWN_SEC = int(os.getenv("MEME_COOLDOWN_SEC", "180"))
 _last_meme_sent_ts: Dict[str, float] = {}
 _meme_cooldown_lock = threading.Lock()
+
+
+def _is_family_chat(chat_name: str) -> bool:
+    name = chat_name or ""
+    return ("饮食" in name) or ("家庭" in name)
 
 
 def _is_meme_on_cooldown(chat_name: str) -> bool:
@@ -153,7 +162,7 @@ def _is_meme_on_cooldown(chat_name: str) -> bool:
     return (time.time() - last_ts) < MEME_COOLDOWN_SEC
 
 
-def _mark_meme_sent(chat_name: str) -> None:
+def mark_meme_sent(chat_name: str) -> None:
     key = chat_name or ""
     with _meme_cooldown_lock:
         _last_meme_sent_ts[key] = time.time()
@@ -163,10 +172,17 @@ def _load_meme_items() -> List[Dict]:
     if not _MEMES_INDEX_PATH.exists():
         return []
     try:
+        st = _MEMES_INDEX_PATH.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        with _memes_cache_lock:
+            if _memes_cache["sig"] == sig:
+                return _memes_cache["items"]
         items = json.loads(_MEMES_INDEX_PATH.read_text(encoding="utf-8"))
-        if not isinstance(items, list):
-            return []
-        return [x for x in items if isinstance(x, dict) and x.get("file")]
+        parsed = [x for x in items if isinstance(x, dict) and x.get("file")] if isinstance(items, list) else []
+        with _memes_cache_lock:
+            _memes_cache["sig"] = sig
+            _memes_cache["items"] = parsed
+        return parsed
     except Exception:
         return []
 
@@ -179,7 +195,7 @@ def _load_meme_menu() -> str:
 
 
 def _build_send_meme_tool(chat_name: str) -> Optional[Dict]:
-    if "家庭" in (chat_name or "") or _is_meme_on_cooldown(chat_name):
+    if _is_family_chat(chat_name) or _is_meme_on_cooldown(chat_name):
         return None
     files = [x["file"] for x in _load_meme_items()]
     if not files:
@@ -204,7 +220,7 @@ def _build_send_meme_tool(chat_name: str) -> Optional[Dict]:
     }
 
 
-def _resolve_meme_filename(raw_inner: str) -> Optional[str]:
+def resolve_meme_filename(raw_inner: str) -> Optional[str]:
     """从脏标签文本（如 'hel 那条“这并非河里”/heli_04'）中安全还原合法文件名。"""
     if not raw_inner:
         return None
@@ -220,14 +236,17 @@ def _resolve_meme_filename(raw_inner: str) -> Optional[str]:
     return None
 
 
+_resolve_meme_filename = resolve_meme_filename
+
+
 def _format_reply_for_memory(clean_reply: str) -> str:
     """将助手回复格式化为客观历史记录：去掉旧标签语法，如实保留已附带表情包文件名。"""
     memes: List[str] = []
-    for m in _MEME_TAG_RE.finditer(clean_reply or ""):
-        resolved = _resolve_meme_filename(m.group(1))
+    for m in MEME_TAG_RE.finditer(clean_reply or ""):
+        resolved = resolve_meme_filename(m.group(1))
         if resolved and resolved not in memes:
             memes.append(resolved)
-    plain = _MEME_TAG_RE.sub("", clean_reply or "").strip()
+    plain = MEME_TAG_RE.sub("", clean_reply or "").strip()
     if not memes:
         return plain
     meme_note = f"(已附带表情: {', '.join(memes)})"
@@ -235,7 +254,7 @@ def _format_reply_for_memory(clean_reply: str) -> str:
 
 
 def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
-    if "家庭" in (chat_name or "") or _is_meme_on_cooldown(chat_name):
+    if _is_family_chat(chat_name) or _is_meme_on_cooldown(chat_name):
         return ""
     meme_menu = _load_meme_menu()
     if not meme_menu:
@@ -329,23 +348,33 @@ def rename_chat_session(old_name: str, new_name: str):
     with _memory_lock:
         if old_name in memory_pool and new_name not in memory_pool:
             memory_pool[new_name] = memory_pool.pop(old_name)
+    with _meme_cooldown_lock:
+        if old_name in _last_meme_sent_ts and new_name not in _last_meme_sent_ts:
+            _last_meme_sent_ts[new_name] = _last_meme_sent_ts.pop(old_name)
 
 
 def record_observer_message(chat_name: str, sender_name: str, text: str):
-    """记录群里未 @ 机器人的消息：写入长期库并保留在短期滑窗中供上下文连贯理解"""
+    """记录群里未 @ 机器人的消息：写入长期库并合并进短期滑窗，避免冷启动重复与刷屏占槽。"""
     if not text:
         return
     memory_store.append_message(chat_name, "observer", text, sender_name=sender_name)
-    line = f"【{sender_name}】: {text}" if sender_name else text
+    line = f"【{sender_name}】: {text}" if (sender_name and not text.startswith("【")) else text
+    now = time.time()
     with _memory_lock:
         if chat_name not in memory_pool:
+            # 刚写入 DB 的消息已被 _hydrate_history_from_db 包含，不重复追加
             memory_pool[chat_name] = {
                 "history": _hydrate_history_from_db(chat_name, limit=20),
-                "last_time": time.time(),
+                "last_time": now,
             }
-        else:
-            memory_pool[chat_name]["last_time"] = time.time()
+            return
+        memory_pool[chat_name]["last_time"] = now
         history = memory_pool[chat_name]["history"]
+        if history and history[-1].get("role") == "user" and isinstance(history[-1].get("content"), str):
+            merged = f"{history[-1]['content']}\n{line}"
+            if len(merged) <= 2000:
+                history[-1]["content"] = merged
+                return
         history.append({"role": "user", "content": line})
         if len(history) > MAX_HISTORY_TURNS * 2:
             memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
@@ -398,8 +427,12 @@ def _ask_gemini(question: str, image_paths: Optional[List[Path]] = None) -> str:
         return "Gemini 外挂模型当前离线或连接超时，请直接结合自身知识或联网搜索回答。"
 
 
-def _search_local_files(query: str = "", filename: str = "", offset: int = 0) -> str:
-    """检索并分段读取微信本地 msg/file 下的文档附件。"""
+def _search_local_files(chat_name: str, query: str = "", filename: str = "", offset: int = 0) -> str:
+    """按会话隔离检索并分段读取当前会话接收过的文档附件（.docx / .pdf / .txt / .md）。"""
+    allowed_names = set(memory_store.list_chat_files(chat_name))
+    if not allowed_names:
+        return "当前会话暂无已接收的本地文档附件。"
+
     from wx_db_reader import _SUPPORTED_DOC_EXTS, _extract_document_text
 
     roots = list((Path.home() / "xwechat_files").glob("*/msg/file"))
@@ -409,7 +442,12 @@ def _search_local_files(query: str = "", filename: str = "", offset: int = 0) ->
     all_files: List[Path] = []
     for root in roots:
         for p in root.rglob("*"):
-            if p.is_file() and p.suffix.lower() in _SUPPORTED_DOC_EXTS and p.stat().st_size > 0:
+            if (
+                p.is_file()
+                and p.name in allowed_names
+                and p.suffix.lower() in _SUPPORTED_DOC_EXTS
+                and p.stat().st_size > 0
+            ):
                 all_files.append(p)
     all_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
@@ -418,7 +456,7 @@ def _search_local_files(query: str = "", filename: str = "", offset: int = 0) ->
         exact = [p for p in all_files if p.name == target_name]
         matched = exact or [p for p in all_files if target_name.lower() in p.name.lower()]
         if not matched:
-            return f"未找到匹配文件：{target_name}"
+            return f"当前会话未找到匹配文件：{target_name}"
         fp = matched[0]
         try:
             start = max(0, int(offset or 0))
@@ -432,14 +470,14 @@ def _search_local_files(query: str = "", filename: str = "", offset: int = 0) ->
     kw = (query or "").strip().lower()
     listed = [p for p in all_files if not kw or kw in p.name.lower()][:20]
     if not listed:
-        return f"未找到文件名包含 '{query}' 的文档。"
+        return f"当前会话未找到文件名包含 '{query}' 的文档。"
     lines = []
     for p in listed:
         st = p.stat()
         dt = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
         kb = max(1, round(st.st_size / 1024))
         lines.append(f"- {p.name} ({kb}KB, {dt})")
-    return "找到以下本地文档：\n" + "\n".join(lines)
+    return "当前会话找到以下文档：\n" + "\n".join(lines)
 
 
 def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Optional[List[Path]] = None) -> str:
@@ -452,6 +490,7 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Opti
         return memory_store.search_memory(chat_name, args.get("query", ""))
     if fn_name == "search_files":
         return _search_local_files(
+            chat_name=chat_name,
             query=str(args.get("query") or ""),
             filename=str(args.get("filename") or ""),
             offset=int(args.get("offset") or 0),
@@ -503,7 +542,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     memory_block = f"\n【长期记忆摘要】：\n{long_summary}\n" if long_summary else ""
     note_block = f"\n【本群专属档案】：\n{group_note}\n" if group_note else ""
 
-    is_family_chat = ("饮食" in (chat_name or "")) or ("家庭" in (chat_name or ""))
+    is_family_chat = _is_family_chat(chat_name)
     persona_block = ""
     if "饮食" in (chat_name or ""):
         persona_block = (
@@ -628,10 +667,8 @@ def _post_chat_endpoint(
         tool_calls = msg_obj.get("tool_calls") or []
         if not tool_calls or step == 3:
             text = (msg_obj.get("content") or "").strip()
-            if chosen_meme and not _MEME_TAG_RE.search(text):
+            if chosen_meme and not MEME_TAG_RE.search(text):
                 text = f"{text}\n[表情:{chosen_meme}]".strip()
-            if chosen_meme or _MEME_TAG_RE.search(text):
-                _mark_meme_sent(chat_name)
             return text
 
         # 保留完整 assistant 消息（兼容 DeepSeek reasoning_content 字段）
@@ -800,29 +837,6 @@ def call_llm(
             logger.error("[%s] LLM request exception: %s", chat_name, e)
             return "大模型连接超时，请稍后再试。"
 
-    elif GEMINI_API_KEY:
-        url = f"{GEMINI_BASE_URL}/v1beta/models/{LLM_MODEL or 'gemini-2.0-flash'}:generateContent?key={GEMINI_API_KEY}"
-        user_parts = []
-        if image_path and image_path.exists():
-            with open(image_path, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode("utf-8")
-            user_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
-        if user_prompt:
-            user_parts.append({"text": user_prompt})
-        contents = list(history) + [{"role": "user", "parts": user_parts}]
-        try:
-            resp = requests.post(url, json={"contents": contents, "generationConfig": {"temperature": 0.7}}, timeout=35)
-            if resp.status_code == 200:
-                clean_reply = clean_markdown_to_text(resp.json()["candidates"][0]["content"]["parts"][0]["text"])
-                history.append({"role": "user", "parts": user_parts})
-                history.append({"role": "model", "parts": [{"text": clean_reply}]})
-                if len(history) > MAX_HISTORY_TURNS * 2:
-                    memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
-                return clean_reply
-        except Exception as e:
-            logger.error("[%s] Gemini request exception: %s", chat_name, e)
-        return "大模型连接超时，请稍后再试。"
-
     logger.error("No LLM configuration found in .env")
     return "【系统提示】尚未配置大模型 API，请检查 .env 文件。"
 
@@ -850,13 +864,13 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
     meme_block = _build_meme_block(
         chat_name,
         extra_rule=(
-            "发图规则：群友发图或斗图氛围轻松时，优先选用可爱猫猫、真猫柴犬与Q版表情"
-            "（`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）接梗，"
-            "非常熟的朋友明显玩梗吐槽时可偶尔用 `heli_*`。想发图时请优先调用 `send_meme(file)` 工具（每轮最多 1 张），不要在正文里写 `[表情:...]`。"
+            "发图规则：默认只发纯文字，不要每次插话都配图。仅在群友发图或斗图特别适合接梗时偶尔调用 `send_meme(file)` 工具附带 1 张"
+            "（优先可爱猫猫、真猫柴犬与Q版表情：`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`；"
+            "非常熟的朋友明显玩梗吐槽时才偶尔用 `heli_*`），不要在正文里写 `[表情:...]`。"
         ),
     )
 
-    is_family_chat = ("饮食" in (chat_name or "")) or ("家庭" in (chat_name or ""))
+    is_family_chat = _is_family_chat(chat_name)
     proactive_persona = (
         "你是一个在家庭群里温和接地气、懂分寸的群成员。"
         if is_family_chat
@@ -870,7 +884,7 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
             "铁律：\n"
             "1. 如果话题平淡、别人正在严肃私聊、你插不上嘴或没必要刷存在感，请**只回复 `[SILENT]`** 三个字+括号，不要多说一个字；\n"
             "2. 当你有好玩的吐槽、神补刀、或者群友在发图/斗图适合跟着捧场接梗时，自然发一句 **10~45 字** 的短回复"
-            + ("（可顺带在末尾贴 1 个 `[表情:文件名]`，或只发 1 个表情包）；\n" if meme_block else "；\n")
+            + ("（默认纯文字；特别贴切接梗时才偶尔调用 `send_meme` 附带 1 张表情包）；\n" if meme_block else "；\n")
             + "3. 如果需要核实某个时事/事实才能接上梗，可以先调用联网搜索再决定。\n"
             f"{meme_block}"
             f"{summary_hint}"
@@ -885,12 +899,12 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
         user_msg = {"role": "user", "content": prompt_text}
 
     try:
-        raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8)
+        raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8, image_paths=image_paths)
         if not raw or "[SILENT]" in raw.upper():
             return ""
         clean_reply = clean_markdown_to_text(raw)
-        plain_text = _MEME_TAG_RE.sub("", clean_reply).strip()
-        has_meme = bool(_MEME_TAG_RE.search(clean_reply))
+        plain_text = MEME_TAG_RE.sub("", clean_reply).strip()
+        has_meme = bool(MEME_TAG_RE.search(clean_reply))
         if (not plain_text and not has_meme) or len(plain_text) > 120:
             return ""
 

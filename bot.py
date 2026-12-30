@@ -77,7 +77,16 @@ import win32gui
 
 import memory_store
 import priceai_monitor
-from llm_service import call_llm, get_deepseek_balance, maybe_proactive_reply, record_observer_message, rename_chat_session
+from llm_service import (
+    MEME_TAG_RE,
+    call_llm,
+    get_deepseek_balance,
+    mark_meme_sent,
+    maybe_proactive_reply,
+    record_observer_message,
+    rename_chat_session,
+    resolve_meme_filename,
+)
 from wx_db_reader import InboundMessage, WeChatDBReader
 
 # =========================================================
@@ -88,7 +97,7 @@ PRIVATE_TARGETS = ["bot", "渥奇", "活出自己"]
 BOT_ALIASES = [
     a.strip() for a in os.getenv(
         "BOT_ALIASES",
-        "bot,Bot,BOT,小丑,大丑,中丑,大白鲨、轩轩、bot,AI,机器人"
+        "bot,Bot,BOT,小丑,大丑,中丑,AI,机器人"
     ).split(",") if a.strip()
 ]
 
@@ -375,20 +384,30 @@ def _focus_input_and_paste(hwnd: int, chat_name: str, paste_fn, log_label: str) 
     return True
 
 
-def _paste_and_send_once(hwnd: int, chat_name: str, chunk: str) -> bool:
+def _paste_and_send_once(hwnd: int, chat_name: str, chunk: str, send_lock=None) -> bool:
+    if send_lock:
+        with send_lock:
+            return _focus_input_and_paste(
+                hwnd, chat_name, lambda: set_clipboard_text(chunk), f"Reply (len={len(chunk)})"
+            )
     return _focus_input_and_paste(
         hwnd, chat_name, lambda: set_clipboard_text(chunk), f"Reply (len={len(chunk)})"
     )
 
 
-def _paste_meme_once(hwnd: int, chat_name: str, meme_path: Path) -> bool:
+def _paste_meme_once(hwnd: int, chat_name: str, meme_path: Path, send_lock=None) -> bool:
+    if send_lock:
+        with send_lock:
+            return _focus_input_and_paste(
+                hwnd, chat_name, lambda: set_clipboard_image(meme_path), f"Meme ({meme_path.name})"
+            )
     return _focus_input_and_paste(
         hwnd, chat_name, lambda: set_clipboard_image(meme_path), f"Meme ({meme_path.name})"
     )
 
 
-def send_text_reply_to_hwnd(hwnd: int, chat_name: str, reply_text: str, llm_elapsed: float = 0.0) -> bool:
-    """DPI 自适应底部输入框点击 + 人类极限节奏分段发送（自动扣减大模型已耗时，避免双重等待）"""
+def send_text_reply_to_hwnd(hwnd: int, chat_name: str, reply_text: str, llm_elapsed: float = 0.0, send_lock=None) -> bool:
+    """DPI 自适应底部输入框点击 + 人类极限节奏分段发送（仅在真正聚焦粘贴的瞬间持锁，休眠不阻塞其他会话）"""
     try:
         chunks = _split_long_reply(reply_text, max_chunk=160)
         if not chunks:
@@ -411,7 +430,7 @@ def send_text_reply_to_hwnd(hwnd: int, chat_name: str, reply_text: str, llm_elap
             logger.info("[%s] Pacing delay: %.2fs (part %d/%d, len=%d)", chat_name, delay, idx + 1, len(chunks), n_chars)
             time.sleep(delay)
 
-            if not _paste_and_send_once(hwnd, chat_name, chunk):
+            if not _paste_and_send_once(hwnd, chat_name, chunk, send_lock=send_lock):
                 return False
 
         return True
@@ -435,7 +454,12 @@ def check_text_at_bot(text: str) -> bool:
         ml = m.lower()
         for alias in BOT_ALIASES:
             al = alias.lower()
-            if al == ml or al in ml or ml in al:
+            if ml == al:
+                return True
+            if al.isascii():
+                if re.search(rf"(?<![a-z0-9]){re.escape(al)}(?![a-z0-9])", ml):
+                    return True
+            elif len(al) >= 2 and al in ml:
                 return True
     return False
 
@@ -459,23 +483,20 @@ PROACTIVE_MIN_MSGS = int(os.getenv("PROACTIVE_MIN_MSGS", "4"))          # 至少
 STICKY_WINDOW_SEC = int(os.getenv("STICKY_WINDOW_SEC", "180"))          # 群聊 @ 一次后保持 3 分钟免 @ 追问窗口
 
 
-_MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
 _MEMES_DIR = Path(__file__).parent / "memes"
 
 
 def _extract_meme_and_text(raw_reply: str) -> Tuple[str, Optional[Path]]:
-    from llm_service import _resolve_meme_filename
-
     meme_path = None
-    for m in _MEME_TAG_RE.finditer(raw_reply or ""):
+    for m in MEME_TAG_RE.finditer(raw_reply or ""):
         if meme_path:
             break
-        resolved = _resolve_meme_filename(m.group(1))
+        resolved = resolve_meme_filename(m.group(1))
         if resolved:
             cand = (_MEMES_DIR / resolved).resolve()
             if cand.parent == _MEMES_DIR.resolve() and cand.exists():
                 meme_path = cand
-    clean_text = _MEME_TAG_RE.sub("", raw_reply or "").strip()
+    clean_text = MEME_TAG_RE.sub("", raw_reply or "").strip()
     return clean_text, meme_path
 
 
@@ -491,35 +512,42 @@ def _send_reply_with_meme(
     sticky_until: Dict[str, float],
     known_chat_hwnds: Dict[str, int],
     send_lock,
+    state_lock,
     open_sticky: bool = True,
 ) -> bool:
     clean_text, meme_path = _extract_meme_and_text(raw_reply)
     if not clean_text and not meme_path:
         return False
 
-    with send_lock:
-        refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
-        if not refreshed:
-            logger.warning("[%s] Target window closed before reply dispatch", chat_name)
-            return False
-        target_hwnd, matched_title = refreshed
+    with state_lock:
+        fallback_hwnd = known_chat_hwnds.get(chat_username)
+    refreshed = find_chat_hwnd(candidate_names, fallback_hwnd=fallback_hwnd)
+    if not refreshed:
+        logger.warning("[%s] Target window closed before reply dispatch", chat_name)
+        return False
+    target_hwnd, matched_title = refreshed
+    with state_lock:
         known_chat_hwnds[chat_username] = target_hwnd
-        sent_ok = True
+
+    sent_ok = True
+    if clean_text:
+        sent_ok = send_text_reply_to_hwnd(target_hwnd, matched_title, clean_text, llm_elapsed=llm_elapsed, send_lock=send_lock)
+    if sent_ok and meme_path:
         if clean_text:
-            sent_ok = send_text_reply_to_hwnd(target_hwnd, matched_title, clean_text, llm_elapsed=llm_elapsed)
-        if sent_ok and meme_path:
-            if clean_text:
-                time.sleep(random.uniform(0.7, 1.3))
-            sent_ok = _paste_meme_once(target_hwnd, matched_title, meme_path)
+            time.sleep(random.uniform(0.7, 1.3))
+        sent_ok = _paste_meme_once(target_hwnd, matched_title, meme_path, send_lock=send_lock)
         if sent_ok:
+            mark_meme_sent(chat_name)
+    if sent_ok:
+        now_done = time.time()
+        with state_lock:
             recent_bot_replies[chat_username].append(clean_text or raw_reply)
-            now_done = time.time()
             st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
             st["last_ts"] = now_done
             st["msg_count"] = 0
             if is_group and open_sticky:
                 sticky_until[chat_username] = now_done + STICKY_WINDOW_SEC
-        return sent_ok
+    return sent_ok
 
 
 def _dispatch_reply_task(
@@ -535,13 +563,15 @@ def _dispatch_reply_task(
     sticky_until: Dict[str, float],
     known_chat_hwnds: Dict[str, int],
     send_lock,
+    state_lock,
 ):
     t_llm0 = time.time()
     reply = call_llm(chat_name, question_text, image_paths=attached_imgs, sticky_followup=sticky_followup)
     llm_elapsed = time.time() - t_llm0
     if not reply:
         if sticky_followup:
-            sticky_until.pop(chat_username, None)
+            with state_lock:
+                sticky_until.pop(chat_username, None)
             if question_text:
                 record_observer_message(chat_name, "", question_text)
         else:
@@ -550,7 +580,7 @@ def _dispatch_reply_task(
 
     _send_reply_with_meme(
         chat_username, chat_name, is_group, candidate_names, reply, llm_elapsed,
-        recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
+        recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock, state_lock,
     )
 
 
@@ -565,6 +595,7 @@ def _proactive_task(
     sticky_until: Dict[str, float],
     known_chat_hwnds: Dict[str, int],
     send_lock,
+    state_lock,
 ):
     t_llm0 = time.time()
     reply = maybe_proactive_reply(chat_name, image_paths=proactive_imgs)
@@ -573,26 +604,27 @@ def _proactive_task(
         return
     if _send_reply_with_meme(
         chat_username, chat_name, True, candidate_names, reply, llm_elapsed,
-        recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
+        recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock, state_lock,
         open_sticky=False,
     ):
-        if proactive_imgs and chat_username in pending_image_ctx:
+        if proactive_imgs:
             consumed = set(proactive_imgs)
-            pending_image_ctx[chat_username] = deque(
-                ((p, ts) for p, ts in pending_image_ctx[chat_username] if p not in consumed),
-                maxlen=5,
-            )
+            with state_lock:
+                if chat_username in pending_image_ctx:
+                    pending_image_ctx[chat_username] = deque(
+                        ((p, ts) for p, ts in pending_image_ctx[chat_username] if p not in consumed),
+                        maxlen=5,
+                    )
 
 
 def _send_alert_to_target(send_lock, target_name: str, msg: str, label: str = "Alert") -> bool:
     """复用机器人发送锁向已弹出的独立聊天窗口主动推送通知。"""
-    with send_lock:
-        target = find_chat_hwnd([target_name])
-        if not target:
-            logger.warning("%s skipped: standalone window for '%s' is not open", label, target_name)
-            return False
-        hwnd, title = target
-        return send_text_reply_to_hwnd(hwnd, title, msg)
+    target = find_chat_hwnd([target_name])
+    if not target:
+        logger.warning("%s skipped: standalone window for '%s' is not open", label, target_name)
+        return False
+    hwnd, title = target
+    return send_text_reply_to_hwnd(hwnd, title, msg, send_lock=send_lock)
 
 
 def _check_deepseek_balance_task(send_lock, alert_state: Dict):
@@ -671,9 +703,14 @@ def main():
 
     import threading
     send_lock = threading.Lock()
+    state_lock = threading.Lock()
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="wxbot_worker")
     balance_state: Dict = {"next_check_ts": time.time() + 5.0, "last_alert_ts": 0.0, "last_alert_val": None, "in_flight": False}
     priceai_state: Dict = {"next_check_ts": time.time() + 15.0, "in_flight": False}
+
+    def _release_in_flight(_f, u):
+        with state_lock:
+            in_flight_chats.discard(u)
 
     while True:
         try:
@@ -700,8 +737,16 @@ def main():
                         continue
                     if m.is_self:
                         continue
-                    if m.text and m.text in recent_bot_replies[chat_username]:
+                    with state_lock:
+                        is_echo = bool(m.text and m.text in recent_bot_replies[chat_username])
+                    if is_echo:
                         continue
+
+                    if m.text and m.text.startswith("[文件附件] "):
+                        first_line = m.text.splitlines()[0]
+                        fname = first_line[len("[文件附件] "):].strip()
+                        if fname:
+                            memory_store.record_chat_file(chat_name, fname)
 
                     if m.is_image:
                         wait_sec = DEBOUNCE_MEDIA_SECONDS
@@ -734,12 +779,14 @@ def main():
                         low32 = m.local_type & 0xFFFFFFFF
                         img_file = reader.resolve_message_image(m)
                         if img_file:
-                            pending_image_ctx[chat_username].append((img_file, now))
+                            with state_lock:
+                                pending_image_ctx[chat_username].append((img_file, now))
+                                q_len = len(pending_image_ctx[chat_username])
                             batch["has_new_image"] = True
                             if low32 != 47:
                                 batch["has_non_sticker_media"] = True
                             logger.info("[%s] Visual context staged: %s (type=%d, queue=%d)",
-                                        chat_name, img_file.name, m.local_type, len(pending_image_ctx[chat_username]))
+                                        chat_name, img_file.name, m.local_type, q_len)
                         if is_group and m.sender_name:
                             media_label = "[发送了表情包]" if low32 == 47 else ("[发送了视频]" if low32 == 43 else "[发送了图片]")
                             batch["raw_observer_msgs"].append((m.sender_name, media_label))
@@ -756,7 +803,8 @@ def main():
                             batch["texts"].append(clean_t)
                             batch["raw_observer_msgs"].append((m.sender_name or chat_name, clean_t))
 
-            ready_chats = [u for u, b in pending_batches.items() if now >= b["deadline"] and u not in in_flight_chats]
+            with state_lock:
+                ready_chats = [u for u, b in pending_batches.items() if now >= b["deadline"] and u not in in_flight_chats]
             for chat_username in ready_chats:
                 batch = pending_batches.pop(chat_username)
                 chat_name = batch["chat_name"]
@@ -770,31 +818,38 @@ def main():
                 if not incoming_texts and not new_image_in_batch:
                     continue
 
-                in_sticky = is_group and (now < sticky_until.get(chat_username, 0.0))
+                with state_lock:
+                    in_sticky = is_group and (now < sticky_until.get(chat_username, 0.0))
+                    fallback_hwnd = known_chat_hwnds.get(chat_username)
 
                 # 群聊静默观察记录 + 克制主动水群评估（非 @ 且不在 3 分钟粘性窗口内）
                 if is_group and not has_at_mention and not in_sticky:
                     for s_name, s_txt in batch["raw_observer_msgs"]:
                         record_observer_message(chat_name, s_name, s_txt)
 
-                    if PROACTIVE_ENABLED and batch["raw_observer_msgs"] and find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username)):
-                        st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
-                        st["msg_count"] += len(batch["raw_observer_msgs"])
-                        proactive_imgs = [
-                            p for p, ts in list(pending_image_ctx.get(chat_username, ()))
-                            if (now - ts) <= 900.0 and p.exists()
-                        ][-4:]
-                        min_msgs = min(2, PROACTIVE_MIN_MSGS) if proactive_imgs else PROACTIVE_MIN_MSGS
-                        if st["msg_count"] >= min_msgs and (now - st["last_ts"]) >= PROACTIVE_COOLDOWN_SEC:
-                            st["msg_count"] = 0
-                            st["last_ts"] = now
-                            in_flight_chats.add(chat_username)
+                    if PROACTIVE_ENABLED and batch["raw_observer_msgs"] and find_chat_hwnd(candidate_names, fallback_hwnd=fallback_hwnd):
+                        should_proactive = False
+                        proactive_imgs: List[Path] = []
+                        with state_lock:
+                            st = proactive_state.setdefault(chat_username, {"last_ts": 0.0, "msg_count": 0})
+                            st["msg_count"] += len(batch["raw_observer_msgs"])
+                            proactive_imgs = [
+                                p for p, ts in list(pending_image_ctx.get(chat_username, ()))
+                                if (now - ts) <= 900.0 and p.exists()
+                            ][-4:]
+                            min_msgs = min(2, PROACTIVE_MIN_MSGS) if proactive_imgs else PROACTIVE_MIN_MSGS
+                            if st["msg_count"] >= min_msgs and (now - st["last_ts"]) >= PROACTIVE_COOLDOWN_SEC:
+                                st["msg_count"] = 0
+                                st["last_ts"] = now
+                                in_flight_chats.add(chat_username)
+                                should_proactive = True
+                        if should_proactive:
                             fut = executor.submit(
                                 _proactive_task,
                                 chat_username, chat_name, candidate_names, proactive_imgs, pending_image_ctx,
-                                recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
+                                recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock, state_lock,
                             )
-                            fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
+                            fut.add_done_callback(lambda _f, u=chat_username: _release_in_flight(_f, u))
                     continue
 
                 # 单独发送纯表情包（无文字、非图片/视频）时不主动单独回复，仅留在视觉队列中待后续引用
@@ -802,11 +857,12 @@ def main():
                     continue
 
                 attached_imgs: List[Path] = []
-                if chat_username in pending_image_ctx and pending_image_ctx[chat_username]:
-                    for img_path, img_ts in list(pending_image_ctx[chat_username]):
-                        if (now - img_ts) <= 900.0 and img_path.exists():
-                            attached_imgs.append(img_path)
-                    pending_image_ctx[chat_username].clear()
+                with state_lock:
+                    if chat_username in pending_image_ctx and pending_image_ctx[chat_username]:
+                        for img_path, img_ts in list(pending_image_ctx[chat_username]):
+                            if (now - img_ts) <= 900.0 and img_path.exists():
+                                attached_imgs.append(img_path)
+                        pending_image_ctx[chat_username].clear()
 
                 question_text = "\n".join(incoming_texts) if incoming_texts else ""
                 if attached_imgs:
@@ -828,7 +884,7 @@ def main():
                     [p.name for p in attached_imgs] if attached_imgs else "None",
                 )
 
-                matched_win = find_chat_hwnd(candidate_names, fallback_hwnd=known_chat_hwnds.get(chat_username))
+                matched_win = find_chat_hwnd(candidate_names, fallback_hwnd=fallback_hwnd)
                 if not matched_win:
                     logger.warning(
                         "[%s] No open standalone window matched %s (currently open: %s). "
@@ -836,16 +892,17 @@ def main():
                         chat_name, candidate_names, sorted(set(scan_standalone_chat_windows().keys()))
                     )
                     continue
-                known_chat_hwnds[chat_username] = matched_win[0]
+                with state_lock:
+                    known_chat_hwnds[chat_username] = matched_win[0]
+                    in_flight_chats.add(chat_username)
 
-                in_flight_chats.add(chat_username)
                 fut = executor.submit(
                     _dispatch_reply_task,
                     chat_username, chat_name, is_group, sticky_followup, candidate_names,
                     question_text, attached_imgs,
-                    recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock,
+                    recent_bot_replies, proactive_state, sticky_until, known_chat_hwnds, send_lock, state_lock,
                 )
-                fut.add_done_callback(lambda _f, u=chat_username: in_flight_chats.discard(u))
+                fut.add_done_callback(lambda _f, u=chat_username: _release_in_flight(_f, u))
 
         except Exception as e:
             logger.error("Runtime loop exception: %s", e, exc_info=True)

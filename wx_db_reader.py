@@ -804,9 +804,7 @@ class WeChatDBReader:
                 exe = md._ffmpeg_exe()
                 if exe:
                     with tempfile.TemporaryDirectory(prefix="wxvid_") as td:
-                        # 抽取最多 4 帧并拼成 2x2 宫格图（tile=2x2），单边缩放控制带宽
-                        vf = "select='not(mod(n,max(1,floor(n/4))))',scale=640:-2,tile=2x2"
-                        # 更稳做法：直接用 fps 抽取约 4 帧后用 Pillow 拼接
+                        # 用 fps 抽取最多 4 帧后用 Pillow 拼成 2x2 宫格图，单边缩放控制带宽
                         subprocess.run(
                             [exe, "-y", "-v", "error", "-i", str(mp4_path), "-vf", "fps=1,scale=640:-2", "-frames:v", "4", str(Path(td) / "v_%02d.jpg")],
                             capture_output=True, timeout=20,
@@ -875,7 +873,10 @@ class WeChatDBReader:
 
         matched: Optional[Path] = None
         for attempt in range(4):
-            cands = [p for p in file_root.rglob(filename) if p.is_file() and p.stat().st_size > 0]
+            cands = [
+                p for p in file_root.rglob("*")
+                if p.is_file() and p.name == filename and p.stat().st_size > 0
+            ]
             if cands:
                 matched = max(cands, key=lambda p: p.stat().st_mtime)
                 break
