@@ -220,6 +220,20 @@ def _resolve_meme_filename(raw_inner: str) -> Optional[str]:
     return None
 
 
+def _format_reply_for_memory(clean_reply: str) -> str:
+    """将助手回复格式化为客观历史记录：去掉旧标签语法，如实保留已附带表情包文件名。"""
+    memes: List[str] = []
+    for m in _MEME_TAG_RE.finditer(clean_reply or ""):
+        resolved = _resolve_meme_filename(m.group(1))
+        if resolved and resolved not in memes:
+            memes.append(resolved)
+    plain = _MEME_TAG_RE.sub("", clean_reply or "").strip()
+    if not memes:
+        return plain
+    meme_note = f"(已附带表情: {', '.join(memes)})"
+    return f"{plain} {meme_note}".strip() if plain else meme_note
+
+
 def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
     if "家庭" in (chat_name or "") or _is_meme_on_cooldown(chat_name):
         return ""
@@ -756,7 +770,7 @@ def call_llm(
                 return ""
 
             clean_reply = clean_markdown_to_text(raw_text)
-            reply_for_mem = _MEME_TAG_RE.sub("", clean_reply).strip() or clean_reply
+            reply_for_mem = _format_reply_for_memory(clean_reply) or clean_reply
 
             # 写入短期滑窗与本地 SQLite 长期记忆
             img_tag = f"[附带 {len(all_images)} 张图片]" if len(all_images) > 1 else "[附带图片]"
@@ -880,7 +894,7 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
         if (not plain_text and not has_meme) or len(plain_text) > 120:
             return ""
 
-        reply_for_mem = plain_text or "[发送了表情包]"
+        reply_for_mem = _format_reply_for_memory(clean_reply) or "[发送了表情包]"
         memory_store.append_message(chat_name, "assistant", reply_for_mem)
         with _memory_lock:
             cur_hist = memory_pool.setdefault(chat_name, {"history": [], "last_time": time.time()})["history"]
