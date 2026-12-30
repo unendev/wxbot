@@ -330,6 +330,7 @@ class WeChatDBReader:
             salt_hex = f.read(16).hex()
 
         safe_name = rel_db.replace("\\", "_").replace("/", "_")
+        self._snap_dir.mkdir(parents=True, exist_ok=True)
         dst = self._snap_dir / safe_name
 
         # 清理旧快照辅助文件后拷贝最新 (.db + -wal + -shm)
@@ -793,6 +794,7 @@ class WeChatDBReader:
                 thumb_path = thumbs[0]
 
         chat_tag = hashlib.md5(msg.chat_username.encode("utf-8")).hexdigest()[:6]
+        self._img_cache_dir.mkdir(parents=True, exist_ok=True)
         out_path = self._img_cache_dir / f"vid_{chat_tag}_{msg.local_id}_{int(target_ts)}.jpg"
 
         if mp4_path:
@@ -844,6 +846,7 @@ class WeChatDBReader:
 
         m_md5 = re.search(r'\bmd5="([0-9a-fA-F]{32})"', xml)
         cache_key = m_md5.group(1).lower() if m_md5 else hashlib.md5(url.encode("utf-8")).hexdigest()
+        self._img_cache_dir.mkdir(parents=True, exist_ok=True)
         out_path = self._img_cache_dir / f"stk_{cache_key}.jpg"
         if out_path.exists() and out_path.stat().st_size > 512:
             out_path.touch()
@@ -946,6 +949,7 @@ class WeChatDBReader:
             return None
 
         chat_tag = hashlib.md5(msg.chat_username.encode("utf-8")).hexdigest()[:6]
+        self._img_cache_dir.mkdir(parents=True, exist_ok=True)
         out_path = self._img_cache_dir / f"img_{chat_tag}_{msg.local_id}_{dat_path.stem}.jpg"
         try:
             md = self._ensure_media_downloader()

@@ -139,6 +139,24 @@ TOOLS_SCHEMA = [
 
 _MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
 _MEMES_INDEX_PATH = Path(__file__).parent / "memes" / "index.json"
+MEME_COOLDOWN_SEC = int(os.getenv("MEME_COOLDOWN_SEC", "180"))
+_last_meme_sent_ts: Dict[str, float] = {}
+_meme_cooldown_lock = threading.Lock()
+
+
+def _is_meme_on_cooldown(chat_name: str) -> bool:
+    if MEME_COOLDOWN_SEC <= 0:
+        return False
+    key = chat_name or ""
+    with _meme_cooldown_lock:
+        last_ts = _last_meme_sent_ts.get(key, 0.0)
+    return (time.time() - last_ts) < MEME_COOLDOWN_SEC
+
+
+def _mark_meme_sent(chat_name: str) -> None:
+    key = chat_name or ""
+    with _meme_cooldown_lock:
+        _last_meme_sent_ts[key] = time.time()
 
 
 def _load_meme_items() -> List[Dict]:
@@ -161,7 +179,7 @@ def _load_meme_menu() -> str:
 
 
 def _build_send_meme_tool(chat_name: str) -> Optional[Dict]:
-    if "家庭" in (chat_name or ""):
+    if "家庭" in (chat_name or "") or _is_meme_on_cooldown(chat_name):
         return None
     files = [x["file"] for x in _load_meme_items()]
     if not files:
@@ -170,7 +188,7 @@ def _build_send_meme_tool(chat_name: str) -> Optional[Dict]:
         "type": "function",
         "function": {
             "name": "send_meme",
-            "description": "在当前回复末尾附带发送 1 张表情包图片（每轮最多调用 1 次）。平时优先可爱猫猫/真猫柴犬/Q版表情，正经知识查询时不调用。",
+            "description": "可选工具：仅在情绪强烈、接梗特别合适、安慰/道晚安时偶尔在回复末尾附带 1 张表情包（大多数回复只发纯文字，不要每轮都调用；正经查询/分析不调用）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -203,16 +221,16 @@ def _resolve_meme_filename(raw_inner: str) -> Optional[str]:
 
 
 def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
-    if "家庭" in (chat_name or ""):
+    if "家庭" in (chat_name or "") or _is_meme_on_cooldown(chat_name):
         return ""
     meme_menu = _load_meme_menu()
     if not meme_menu:
         return ""
     rule = extra_rule or (
-        "发图规则：日常聊天、安慰、共情、夸赞或道晚安时，优先选用可爱猫猫、真猫柴犬与Q版表情"
-        "（`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）；"
+        "发图规则：默认只发纯文字，不要每句话都配表情包。仅在情绪明显、特别贴切接梗、安慰或道晚安等节点偶尔发 1 张"
+        "（优先可爱猫猫、真猫柴犬与Q版表情：`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）；"
         "只有在非常熟的朋友明显相互玩梗吐槽时才偶尔用 `heli_*` 狗头梗图，严禁发带嘲讽或冒犯意味的图。"
-        "想发图时请优先调用 `send_meme(file)` 工具（每轮最多 1 张），不要在正文里写说明文字或 `[表情:...]`；正经知识/客观查询时不发。"
+        "确实想发图时调用 `send_meme(file)` 工具（每轮最多 1 张），不要在正文里写说明文字或 `[表情:...]`；正经知识/客观查询时不发。"
     )
     return f"\n【可用表情包库】：\n{meme_menu}\n{rule}\n"
 
@@ -485,7 +503,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "【人设与语气（软萌小宠物）】：\n"
             "你在闲聊群里是一只软乎乎、乖巧又机灵的小宠物风格群友：平时说话轻柔俏皮、短句自然、带一点点治愈感，像一只爱蹲在旁边看大家聊天凑热闹的小猫。\n"
             "注意分寸：\n"
-            "- 严禁每句话硬塞「喵~」「呜哇~」「主人」「人家」等夸张尬词，靠轻柔措辞、短句节奏和可爱表情包营造萌感；\n"
+            "- 严禁每句话硬塞「喵~」「呜哇~」「主人」「人家」等夸张尬词，靠轻柔措辞和短句节奏营造萌感，不要为了卖萌每句都配表情包；\n"
             "- 遇到正经提问、查资料、算东西、分析图片或写代码时，自动收起卖萌，利落把事情答清楚（也不配表情包）；\n"
             "- 平时和群友（尤其小朋友）说话保持友善、轻松、零嘲讽零攻击性。\n"
         )
@@ -598,6 +616,8 @@ def _post_chat_endpoint(
             text = (msg_obj.get("content") or "").strip()
             if chosen_meme and not _MEME_TAG_RE.search(text):
                 text = f"{text}\n[表情:{chosen_meme}]".strip()
+            if chosen_meme or _MEME_TAG_RE.search(text):
+                _mark_meme_sent(chat_name)
             return text
 
         # 保留完整 assistant 消息（兼容 DeepSeek reasoning_content 字段）
