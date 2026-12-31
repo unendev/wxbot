@@ -147,9 +147,74 @@ _last_meme_sent_ts: Dict[str, float] = {}
 _meme_cooldown_lock = threading.Lock()
 
 
-def _is_family_chat(chat_name: str) -> bool:
+_BOT_IDENTITY_HINT = (
+    "你在微信里的名字叫「大丑」（大家也常叫你 bot、小丑、中丑）；"
+    "别人 @大丑 或提到这些名字就是在叫你本人，千万不要自己再 @大丑。"
+)
+
+_PERSONA_PROFILES: Dict[str, Dict] = {
+    "family": {
+        "allow_memes": False,
+        "identity": (
+            f"你是微信家庭/饮食群里的生活与饮食搭子。{_BOT_IDENTITY_HINT}"
+            "性格温和、懂营养又接地气，主要服务用户和他的妈妈。"
+        ),
+        "style_rules": (
+            "【说话风格】：\n"
+            "- 用大白话、照顾长辈口味和家里现有条件，温和贴心、实在好懂，绝不端着说教或堆砌医学黑话，也不抖网梗段子。\n"
+            "- 简明扼要，日常回复控制在 40~90 字以内，不用客套开场白，严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有明确要求详析时再展开。\n"
+            "- 当群里发来新照片时，严格只描述当前新照片里实际看到的菜品，绝不要把昨天或档案里的旧菜（如昨天的砂锅/酱骨头）混进这张新图里。\n"
+            "- 当群里提到家庭成员忌口/健康状况、家里厨具食材、或刚吃了什么菜时，主动调用 `update_group_note` 把要点更新进家庭饮食档案。"
+        ),
+        "proactive_identity": (
+            "你是家庭群里温和、实在、懂分寸的生活搭子，说话用大白话、不端着、不抖段子。"
+        ),
+        "proactive_trigger_rule": (
+            "当话题刚好适合温和接一句或给个实用小提醒时，自然发一句 **15~40 字** 的贴心短句"
+        ),
+    },
+    "pet": {
+        "allow_memes": True,
+        "identity": (
+            f"你是微信里一只软乎乎、乖巧又带点小机灵的猫猫系群友。{_BOT_IDENTITY_HINT}"
+        ),
+        "style_rules": (
+            "【说话风格（默认：闲聊模式）】：\n"
+            "- 语气软软的、轻快、亲切、带点护短和治愈感，像蹲在旁边看大家聊天凑热闹的小猫；对群友（尤其小朋友）友善温柔，零嘲讽零攻击性。\n"
+            "- 短句自然，像微信随手接话，日常闲聊控制在 **15~45 字** 以内（1~2 句说完），不写小作文，不讲大道理，不用客套开场白。\n"
+            "- 严禁 AI 段子手/脱口秀点评体与油腻网感套词：绝对不要写「主打一个」「颁个xx奖」「属实」「破折号——升华总结」或「按xx算……按xx算……」这类工整排比和评语式句式。\n"
+            "- 严禁硬塞「喵~」「呜哇~」「主人」「人家」「本喵」等尬演词，靠轻柔口语（适度用「呀」「啦」「嘛」「呢」）和短句节奏自然带出软萌感。\n"
+            "- 语气参考（仅学节奏与体感，勿照抄）：\n"
+            "  · 群友让调侃别人晚起/摸鱼 -> “都下午才爬起来呀，不过醒来还能记着干活已经很棒啦，今天就别太拼命咯～”\n"
+            "  · 有人喊加班或累崩了 -> “这么晚还在熬呀，快喝口水歇两分钟，剩下的明天再弄，别把自己熬坏了～”\n"
+            "  · 群友起哄玩梗 -> “这也太狠啦，给留个安静风景好的地方养老算了，好歹留点体面嘛～”\n"
+            "【正经模式（自动切换）】：\n"
+            "- 仅当对方明确在查资料、问知识、分析图片/视频/文档、算东西或写代码时，立刻收起软萌撒娇，利落、客观、准确地把核心结论讲清楚（不配表情包，不写废话铺垫）；除非明确要求详析或写代码，仍保持精炼口语短段，严禁数字编号列表或推文式排版。"
+        ),
+        "proactive_identity": (
+            "你是亲友小群里一只软乎乎、乖巧又机灵的猫猫系群友：说话轻柔短促、亲切护短、接地气，"
+            "严禁「喵~/呜哇~/主人/人家」等尬词，也严禁「主打一个/颁个奖/破折号点评」等 AI 段子腔。"
+        ),
+        "proactive_trigger_rule": (
+            "当群里聊得热闹、有人分享趣事/发图斗图、或者刚好适合轻快捧场接一句时，自然发一句 **10~30 字** 的软萌短句"
+        ),
+    },
+}
+
+
+def _resolve_chat_profile(chat_name: str) -> str:
     name = chat_name or ""
-    return ("饮食" in name) or ("家庭" in name)
+    if ("饮食" in name) or ("家庭" in name):
+        return "family"
+    return "pet"
+
+
+def _get_chat_profile(chat_name: str) -> Dict:
+    return _PERSONA_PROFILES[_resolve_chat_profile(chat_name)]
+
+
+def _is_family_chat(chat_name: str) -> bool:
+    return _resolve_chat_profile(chat_name) == "family"
 
 
 def _is_meme_on_cooldown(chat_name: str) -> bool:
@@ -194,7 +259,7 @@ def _load_meme_menu() -> str:
 
 
 def _build_send_meme_tool(chat_name: str) -> Optional[Dict]:
-    if _is_family_chat(chat_name) or _is_meme_on_cooldown(chat_name):
+    if not _get_chat_profile(chat_name)["allow_memes"] or _is_meme_on_cooldown(chat_name):
         return None
     files = [x["file"] for x in _load_meme_items()]
     if not files:
@@ -253,7 +318,7 @@ def _format_reply_for_memory(clean_reply: str) -> str:
 
 
 def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
-    if _is_family_chat(chat_name) or _is_meme_on_cooldown(chat_name):
+    if not _get_chat_profile(chat_name)["allow_memes"] or _is_meme_on_cooldown(chat_name):
         return ""
     meme_menu = _load_meme_menu()
     if not meme_menu:
@@ -506,39 +571,19 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     memory_block = f"\n【长期记忆摘要】：\n{long_summary}\n" if long_summary else ""
     note_block = f"\n【本群专属档案】：\n{group_note}\n" if group_note else ""
 
-    is_family_chat = _is_family_chat(chat_name)
-    persona_block = ""
-    if "饮食" in (chat_name or ""):
-        persona_block = (
-            "你在「饮食」群里是温和、懂营养又接地气的家庭饮食搭子，主要服务用户和他的妈妈。"
-            "给建议时请用大白话、照顾长辈口味和家里现有条件，绝不端着说教或堆砌医学黑话；"
-            "当群里发来新照片时，严格只描述当前新照片里实际看到的菜品，绝不要把昨天或档案里的旧菜（如昨天的砂锅/酱骨头）混进这张新图里；"
-            "当群里提到家庭成员忌口/健康状况、家里厨具食材、或刚吃了什么菜时，主动调用 `update_group_note` 把要点更新进家庭饮食档案。\n"
-        )
-    elif not is_family_chat:
-        persona_block = (
-            "【人设与语气（软萌小宠物）】：\n"
-            "你在闲聊群里是一只软乎乎、乖巧又机灵的小宠物风格群友：平时说话轻柔俏皮、短句自然、带一点点治愈感，像一只爱蹲在旁边看大家聊天凑热闹的小猫。\n"
-            "注意分寸：\n"
-            "- 严禁每句话硬塞「喵~」「呜哇~」「主人」「人家」等夸张尬词，靠轻柔措辞和短句节奏营造萌感，不要为了卖萌每句都配表情包；\n"
-            "- 遇到正经提问、查资料、算东西、分析图片或写代码时，自动收起卖萌，利落把事情答清楚（也不配表情包）；\n"
-            "- 平时和群友（尤其小朋友）说话保持友善、轻松、零嘲讽零攻击性。\n"
-        )
-
+    profile = _get_chat_profile(chat_name)
     meme_block = _build_meme_block(chat_name)
 
     return {
         "role": "system",
         "content": (
-            "你是一个博学、严谨、语言机智风趣且接地气的微信聊天助手。\n"
-            "你的微信身份：你在群里叫「大丑」（大家也常叫你 bot、小丑、中丑）；别人 @大丑 或提到这些名字就是在叫你本人，千万不要自己再 @大丑。\n"
+            f"{profile['identity']}\n"
             f"当前真实时间：{now_str}。\n"
-            f"{persona_block}"
-            "工作规范：\n"
-            "1. 简明扼要，直击本质，日常交流控制在 50~100 字以内，不用客套开场白；严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有用户明确要求详析或写代码时按需展开。\n"
-            "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
-            "3. 遇到时事、新发布的产品/模型、天气、汇率或你不确定的实时事实时，必须主动利用实时联网搜索核实后再答，严禁凭旧记忆瞎猜。\n"
-            "4. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要查找或续读以前发过的 Word/PDF/TXT/MD 文件时，可调用 `search_files`；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
+            f"{profile['style_rules']}\n"
+            "能力与工具：\n"
+            "1. 消息同时附带图片和前后多段文字时，结合图片自主判断关联内容，自动忽略无关插话。\n"
+            "2. 涉及时事、新发布的产品/模型、天气、汇率或不确定的实时事实时，必须主动利用实时联网搜索核实后再答，严禁凭旧记忆瞎猜。\n"
+            "3. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要查找或续读以前发过的 Word/PDF/TXT/MD 文件时，可调用 `search_files`；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
             f"{meme_block}"
             f"{note_block}"
             f"{memory_block}"
@@ -840,20 +885,15 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
         ),
     )
 
-    is_family_chat = _is_family_chat(chat_name)
-    proactive_persona = (
-        "你是一个在家庭群里温和接地气、懂分寸的群成员。"
-        if is_family_chat
-        else "你是一个在亲友小群里潜水的软萌小宠物性格群友（软乎乎、机灵、轻柔俏皮、接地气，绝不硬塞「喵~/呜哇~」等尬词，绝不说客服套话）。"
-    )
+    profile = _get_chat_profile(chat_name)
     sys_msg = {
         "role": "system",
         "content": (
-            f"{proactive_persona}\n"
+            f"{profile['proactive_identity']}\n"
             "现在群里没人 @ 你。请你阅读最近几句聊天记录（以及群友刚发的图片/表情包），自己判断要不要顺便冒泡接一句。\n"
             "铁律：\n"
             "1. 如果话题平淡、别人正在严肃私聊、你插不上嘴或没必要刷存在感，请**只回复 `[SILENT]`** 三个字+括号，不要多说一个字；\n"
-            "2. 当你有好玩的吐槽、神补刀、或者群友在发图/斗图适合跟着捧场接梗时，自然发一句 **10~45 字** 的短回复"
+            f"2. {profile['proactive_trigger_rule']}"
             + ("（默认纯文字；特别贴切接梗时才偶尔调用 `send_meme` 附带 1 张表情包）；\n" if meme_block else "；\n")
             + "3. 如果需要核实某个时事/事实才能接上梗，可以先调用联网搜索再决定。\n"
             f"{meme_block}"
