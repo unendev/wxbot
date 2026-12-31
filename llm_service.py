@@ -17,13 +17,14 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
 
 import memory_store
+import youtube_reader
 
 logger = logging.getLogger("wxbot.llm")
 _http_tls = threading.local()
@@ -66,6 +67,11 @@ GEMINI_PRIMARY_PROXY_PORT = int(
     os.getenv("GEMINI_PRIMARY_PROXY_PORT", os.getenv("GEMINI_8300_PROXY_PORT", "7897"))
 )
 GEMINI_PRIMARY_PORT = urlparse(GEMINI_PRIMARY_URL).port or 7860
+_gemini_host = urlparse(GEMINI_PRIMARY_URL).hostname or ""
+YOUTUBE_PROXY_URL = os.getenv(
+    "YOUTUBE_PROXY_URL",
+    f"http://{_gemini_host}:{GEMINI_PRIMARY_PROXY_PORT}" if (_gemini_host and GEMINI_PRIMARY_PROXY_PORT > 0) else "",
+).strip()
 
 _gemini_state = {"healthy_until": 0.0, "cooldown_until": 0.0}
 _gemini_lock = threading.Lock()
@@ -658,56 +664,6 @@ def _post_chat_endpoint(
     return None
 
 
-_YOUTUBE_URL_RE = re.compile(
-    r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?[^\s<>\"']*?\bv=|shorts/|live/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])",
-    re.IGNORECASE,
-)
-
-
-def _extract_youtube_urls(text: str, limit: int = 2) -> List[str]:
-    """提取消息中的 YouTube 视频链接并归一化为标准 watch URL（去重，最多 limit 条）。"""
-    if not text:
-        return []
-    seen: List[str] = []
-    for m in _YOUTUBE_URL_RE.finditer(text):
-        url = f"https://www.youtube.com/watch?v={m.group(1)}"
-        if url not in seen:
-            seen.append(url)
-            if len(seen) >= limit:
-                break
-    return seen
-
-
-def _attach_youtube_video_parts(messages: List[Dict]) -> Tuple[List[Dict], bool]:
-    """为发往 Gemini 的最后一条用户消息附加原生 video_url 块（不修改原始 messages 与记忆池）。"""
-    if not messages:
-        return messages, False
-    last = messages[-1]
-    if last.get("role") != "user":
-        return messages, False
-    content = last.get("content")
-    if isinstance(content, str):
-        yt_urls = _extract_youtube_urls(content)
-        if not yt_urls:
-            return messages, False
-        new_blocks: List[Dict] = [{"type": "video_url", "video_url": {"url": u}} for u in yt_urls]
-        new_blocks.append({"type": "text", "text": content})
-    elif isinstance(content, list):
-        joined_txt = "\n".join(
-            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
-        )
-        yt_urls = _extract_youtube_urls(joined_txt)
-        if not yt_urls:
-            return messages, False
-        new_blocks = [{"type": "video_url", "video_url": {"url": u}} for u in yt_urls] + list(content)
-    else:
-        return messages, False
-
-    out = list(messages)
-    out[-1] = {**last, "content": new_blocks}
-    return out, True
-
-
 def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7) -> str:
     active_tools = list(TOOLS_SCHEMA)
     meme_tool = _build_send_meme_tool(chat_name)
@@ -716,20 +672,16 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
 
     if GEMINI_PRIMARY_ENABLED and _is_gemini_available():
         std_tools = [t for t in active_tools if t.get("type") == "function"]
-        gemini_msgs, has_yt = _attach_youtube_video_parts(messages)
-        gemini_read_timeout = 55 if has_yt else 30
-        if has_yt:
-            logger.info("[%s] Attached native YouTube video_url for Gemini-%d", chat_name, GEMINI_PRIMARY_PORT)
         try:
             ans = _post_chat_endpoint(
                 chat_name=chat_name,
                 api_url=GEMINI_PRIMARY_URL,
                 api_key=GEMINI_PRIMARY_API_KEY,
                 model_name=GEMINI_PRIMARY_MODEL,
-                messages=gemini_msgs,
+                messages=messages,
                 tools_schema=std_tools,
                 temperature=temperature,
-                req_timeout=(2.5, gemini_read_timeout),
+                req_timeout=(2.5, 45),
             )
             if ans:
                 logger.info("[%s] Answered via Gemini-%d (%s)", chat_name, GEMINI_PRIMARY_PORT, GEMINI_PRIMARY_MODEL)
@@ -769,6 +721,13 @@ def call_llm(
 
     if LLM_API_URL:
         user_content = _encode_image_blocks(all_images, chat_name=chat_name)
+        yt_contexts = []
+        if user_prompt:
+            for vid in youtube_reader.extract_youtube_ids(user_prompt, limit=2):
+                yt_ctx = youtube_reader.fetch_youtube_context(vid, proxy_url=YOUTUBE_PROXY_URL)
+                if yt_ctx:
+                    yt_contexts.append(yt_ctx)
+                    user_content.extend(yt_ctx.to_image_blocks())
 
         if user_prompt:
             has_vid = any(p.name.startswith("vid_") for p in all_images)
@@ -777,11 +736,14 @@ def call_llm(
                 f"请直接结合画面内容回答，不要一上来就说“看不了视频”，若有声音或未覆盖片段再如实说明只看到了关键帧/封面）]\n{user_prompt}"
                 if has_vid else user_prompt
             )
+            if yt_contexts:
+                yt_text = "\n\n".join(c.format_text_block() for c in yt_contexts)
+                prompt_text = f"{prompt_text}\n\n{yt_text}"
             user_content.append({"type": "text", "text": prompt_text})
         if not user_content:
             return ""
 
-        final_user_msg = user_prompt if (len(user_content) == 1 and not all_images) else user_content
+        final_user_msg = user_prompt if (len(user_content) == 1 and not all_images and not yt_contexts) else user_content
         sys_msg = _build_system_prompt(chat_name)
         if sticky_followup:
             sys_msg = {
