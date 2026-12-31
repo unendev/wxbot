@@ -347,27 +347,49 @@ def _build_fallback_thumb_grid(session: requests.Session, video_id: str) -> Tupl
                 pass
 
 
-def fetch_youtube_context(video_id: str, proxy_url: str = "") -> Optional[YouTubeContext]:
-    """拉取单个 YouTube 视频的元数据、字幕与 3x3 关键帧九宫格（纯内存，失败返回 None）。"""
+def fetch_youtube_context(
+    video_id: str,
+    proxy_url: str = "",
+    proxy_urls: Optional[List[str]] = None,
+) -> Optional[YouTubeContext]:
+    """拉取单个 YouTube 视频的元数据、字幕与 3x3 关键帧九宫格（纯内存，支持多代理自动降级，失败返回 None）。"""
     if not video_id:
         return None
-    if proxy_url and not _check_proxy_reachable(proxy_url):
-        logger.debug("YouTube proxy %s unreachable, skipping extraction", proxy_url)
-        return None
 
-    session = _make_session(proxy_url)
-    try:
-        resp = session.post(
-            _INNERTUBE_PLAYER_URL,
-            json={"videoId": video_id, "context": _ANDROID_CONTEXT},
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            logger.warning("YouTube player API returned HTTP %d for %s", resp.status_code, video_id)
-            return None
-        data = resp.json()
-    except Exception as e:
-        logger.warning("YouTube player API failed for %s: %s", video_id, e)
+    candidates: List[str] = []
+    for p in (proxy_urls or []):
+        p = (p or "").strip()
+        if p and p not in candidates:
+            candidates.append(p)
+    if proxy_url and proxy_url.strip() not in candidates:
+        candidates.append(proxy_url.strip())
+    if not candidates:
+        candidates = [""]
+
+    session = None
+    data = None
+    used_proxy = ""
+    for cand in candidates:
+        if cand and not _check_proxy_reachable(cand, timeout=0.45):
+            logger.debug("YouTube proxy %s unreachable, trying next", cand)
+            continue
+        s = _make_session(cand)
+        try:
+            resp = s.post(
+                _INNERTUBE_PLAYER_URL,
+                json={"videoId": video_id, "context": _ANDROID_CONTEXT},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                session = s
+                data = resp.json()
+                used_proxy = cand or "direct"
+                break
+            logger.warning("YouTube player API via %s returned HTTP %d for %s", cand or "direct", resp.status_code, video_id)
+        except Exception as e:
+            logger.warning("YouTube player API via %s failed for %s: %s", cand or "direct", video_id, e)
+
+    if session is None or not isinstance(data, dict):
         return None
 
     vd = data.get("videoDetails") or {}
@@ -394,8 +416,8 @@ def fetch_youtube_context(video_id: str, proxy_url: str = "") -> Optional[YouTub
         return None
 
     logger.info(
-        "YouTube extracted [%s]: title='%s', dur=%ds, transcript=%d chars (%s), grid=%d frames",
-        video_id, title[:40], length_sec, len(transcript), transcript_lang or "none", frame_cnt,
+        "YouTube extracted [%s] via %s: title='%s', dur=%ds, transcript=%d chars (%s), grid=%d frames",
+        video_id, used_proxy, title[:40], length_sec, len(transcript), transcript_lang or "none", frame_cnt,
     )
     return YouTubeContext(
         video_id=video_id,

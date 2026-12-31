@@ -68,10 +68,17 @@ GEMINI_PRIMARY_PROXY_PORT = int(
 )
 GEMINI_PRIMARY_PORT = urlparse(GEMINI_PRIMARY_URL).port or 7860
 _gemini_host = urlparse(GEMINI_PRIMARY_URL).hostname or ""
-YOUTUBE_PROXY_URL = os.getenv(
-    "YOUTUBE_PROXY_URL",
-    f"http://{_gemini_host}:{GEMINI_PRIMARY_PROXY_PORT}" if (_gemini_host and GEMINI_PRIMARY_PROXY_PORT > 0) else "",
-).strip()
+_default_yt_proxies = ["http://127.0.0.1:7895", "http://127.0.0.1:7897"]
+if _gemini_host and GEMINI_PRIMARY_PROXY_PORT > 0:
+    _lan_proxy = f"http://{_gemini_host}:{GEMINI_PRIMARY_PROXY_PORT}"
+    if _lan_proxy not in _default_yt_proxies:
+        _default_yt_proxies.append(_lan_proxy)
+_env_yt_proxies = os.getenv("YOUTUBE_PROXY_URLS", os.getenv("YOUTUBE_PROXY_URL", "")).strip()
+YOUTUBE_PROXY_URLS: List[str] = (
+    [p.strip() for p in _env_yt_proxies.split(",") if p.strip()]
+    if _env_yt_proxies
+    else _default_yt_proxies
+)
 
 _gemini_state = {"healthy_until": 0.0, "cooldown_until": 0.0}
 _gemini_lock = threading.Lock()
@@ -724,7 +731,7 @@ def call_llm(
         yt_contexts = []
         if user_prompt:
             for vid in youtube_reader.extract_youtube_ids(user_prompt, limit=2):
-                yt_ctx = youtube_reader.fetch_youtube_context(vid, proxy_url=YOUTUBE_PROXY_URL)
+                yt_ctx = youtube_reader.fetch_youtube_context(vid, proxy_urls=YOUTUBE_PROXY_URLS)
                 if yt_ctx:
                     yt_contexts.append(yt_ctx)
                     user_content.extend(yt_ctx.to_image_blocks())
