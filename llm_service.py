@@ -121,20 +121,6 @@ TOOLS_SCHEMA = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "ask_gemini",
-            "description": "向免费外挂的 Gemini 模型咨询知识类、科普、历史文化、游戏机制、营养搭配、识图辨物或跨领域复杂问题；若本轮对话附带了图片，工具会自动把图片一并传给 Gemini 联合分析。日常闲聊、玩梗、打招呼不要调用。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "要向 Gemini 咨询的清晰问题"}
-                },
-                "required": ["question"],
-            },
-        },
-    },
 ]
 
 
@@ -394,41 +380,6 @@ def _encode_image_blocks(image_paths: Optional[List[Path]], chat_name: str = "wx
     return blocks
 
 
-def _ask_gemini(question: str, image_paths: Optional[List[Path]] = None) -> str:
-    if not GEMINI_PRIMARY_URL or not (question or "").strip():
-        return "Gemini 外挂模型未配置或问题为空，请直接回答。"
-    if not _is_gemini_available():
-        return "Gemini 外挂模型当前离线或处于冷却期，请直接结合自身知识或联网搜索回答。"
-    img_blocks = _encode_image_blocks(image_paths, chat_name="Gemini")
-    user_payload = (img_blocks + [{"type": "text", "text": question.strip()}]) if img_blocks else question.strip()
-    try:
-        resp = _direct_request(
-            "POST",
-            GEMINI_PRIMARY_URL,
-            headers={
-                "Authorization": f"Bearer {GEMINI_PRIMARY_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": GEMINI_PRIMARY_MODEL,
-                "messages": [
-                    {"role": "system", "content": "请用简洁、准确、客观的中文直接给出核心知识点和结论（控制在 300 字以内）。"},
-                    {"role": "user", "content": user_payload},
-                ],
-                "temperature": 0.4,
-            },
-            timeout=(2.5, 50),
-        )
-        if resp.status_code == 200:
-            ans = (resp.json()["choices"][0]["message"].get("content") or "").strip()
-            if ans:
-                return ans[:1500]
-        return f"Gemini 外挂模型返回状态 {resp.status_code}，请直接结合自身知识或联网搜索回答。"
-    except Exception as e:
-        logger.debug("ask_gemini fallback (%s)", e)
-        return "Gemini 外挂模型当前离线或连接超时，请直接结合自身知识或联网搜索回答。"
-
-
 def _search_local_files(chat_name: str, query: str = "", filename: str = "", offset: int = 0) -> str:
     """按会话隔离检索并分段读取当前会话接收过的文档附件（.docx / .pdf / .txt / .md）。"""
     allowed_names = set(memory_store.list_chat_files(chat_name))
@@ -482,7 +433,7 @@ def _search_local_files(chat_name: str, query: str = "", filename: str = "", off
     return "当前会话找到以下文档：\n" + "\n".join(lines)
 
 
-def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Optional[List[Path]] = None) -> str:
+def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
     try:
         args = json.loads(args_raw) if args_raw else {}
     except Exception:
@@ -499,8 +450,6 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str, image_paths: Opti
         )
     if fn_name == "update_group_note":
         return memory_store.save_group_note(chat_name, args.get("content", ""))
-    if fn_name == "ask_gemini":
-        return _ask_gemini(args.get("question", ""), image_paths=image_paths)
     return f"未知工具: {fn_name}"
 
 
@@ -576,8 +525,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "1. 简明扼要，直击本质，日常交流控制在 50~100 字以内，不用客套开场白；严禁使用数字编号列表或推文式排版，用自然口语短段回答；唯有用户明确要求详析或写代码时按需展开。\n"
             "2. 如果消息同时附带了图片和前后多段文字，请结合图片自主判断关联内容，自动忽略不相关的插话。\n"
             "3. 遇到时事、新发布的产品/模型、天气、汇率或你不确定的实时事实时，必须主动利用实时联网搜索核实后再答，严禁凭旧记忆瞎猜。\n"
-            "4. 遇到知识类、科普、历史文化、游戏机制、技术原理或需要结合图片判断营养/辨物/细节的问题时，若当前环境提供了 `ask_gemini` 工具可调用取经比对（当前轮图片会自动同步给它），取长补短后再答；日常闲聊、斗图、寒暄不要调用。\n"
-            "5. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要查找或续读以前发过的 Word/PDF/TXT/MD 文件时，可调用 `search_files`；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
+            "4. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要查找或续读以前发过的 Word/PDF/TXT/MD 文件时，可调用 `search_files`；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
             f"{meme_block}"
             f"{note_block}"
             f"{memory_block}"
@@ -645,7 +593,6 @@ def _post_chat_endpoint(
     messages: List[Dict],
     tools_schema: List[Dict],
     temperature: float = 0.7,
-    image_paths: Optional[List[Path]] = None,
     req_timeout=(3.0, 35),
 ) -> Optional[str]:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -702,7 +649,7 @@ def _post_chat_endpoint(
                 else:
                     result_str = "表情包文件名无效，请忽略并直接输出文字回复。"
             else:
-                result_str = _execute_tool(chat_name, fn_name, fn_args, image_paths=image_paths)
+                result_str = _execute_tool(chat_name, fn_name, fn_args)
             working_msgs.append({
                 "role": "tool",
                 "tool_call_id": tc.get("id", ""),
@@ -761,14 +708,14 @@ def _attach_youtube_video_parts(messages: List[Dict]) -> Tuple[List[Dict], bool]
     return out, True
 
 
-def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7, image_paths: Optional[List[Path]] = None) -> str:
+def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7) -> str:
     active_tools = list(TOOLS_SCHEMA)
     meme_tool = _build_send_meme_tool(chat_name)
     if meme_tool:
         active_tools.append(meme_tool)
 
     if GEMINI_PRIMARY_ENABLED and _is_gemini_available():
-        std_tools = [t for t in active_tools if t.get("type") == "function" and (t.get("function") or {}).get("name") != "ask_gemini"]
+        std_tools = [t for t in active_tools if t.get("type") == "function"]
         gemini_msgs, has_yt = _attach_youtube_video_parts(messages)
         gemini_read_timeout = 55 if has_yt else 30
         if has_yt:
@@ -782,7 +729,6 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
                 messages=gemini_msgs,
                 tools_schema=std_tools,
                 temperature=temperature,
-                image_paths=image_paths,
                 req_timeout=(2.5, gemini_read_timeout),
             )
             if ans:
@@ -800,7 +746,6 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
         messages=messages,
         tools_schema=active_tools,
         temperature=temperature,
-        image_paths=image_paths,
         req_timeout=35,
     )
     if ans is not None:
@@ -852,7 +797,7 @@ def call_llm(
 
         t0 = time.time()
         try:
-            raw_text = _post_chat_with_tools(chat_name, messages, temperature=LLM_TEMPERATURE, image_paths=all_images)
+            raw_text = _post_chat_with_tools(chat_name, messages, temperature=LLM_TEMPERATURE)
             cost = time.time() - t0
             if not raw_text:
                 return ""
@@ -955,7 +900,7 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
         user_msg = {"role": "user", "content": prompt_text}
 
     try:
-        raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8, image_paths=image_paths)
+        raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8)
         if not raw or "[SILENT]" in raw.upper():
             return ""
         clean_reply = clean_markdown_to_text(raw)
