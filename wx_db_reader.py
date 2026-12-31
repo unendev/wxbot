@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -32,6 +33,32 @@ import zstandard
 from PIL import Image, ImageStat
 
 logger = logging.getLogger("wxbot.db")
+
+
+def _import_wechatauto_safely():
+    """导入 wechatauto 时隔离其 logger.py 对全局 root logging 与 stdout 的副作用。"""
+    root_logger = logging.getLogger()
+    saved_handlers = list(root_logger.handlers)
+    saved_level = root_logger.level
+    saved_stdout = sys.stdout
+    try:
+        import wechatauto.db as wadb
+        import wechatauto.media as wamedia
+        from wechatauto.param import WxParam
+
+        WxParam.ENABLE_FILE_LOGGER = False
+        logging.getLogger("wechatauto").setLevel(logging.WARNING)
+        return wadb, wamedia
+    finally:
+        root_logger.handlers[:] = saved_handlers
+        root_logger.setLevel(saved_level)
+        if sys.stdout is not saved_stdout:
+            try:
+                if hasattr(sys.stdout, "detach"):
+                    sys.stdout.detach()
+            except Exception:
+                pass
+            sys.stdout = saved_stdout
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _ZSTD_DCTX = zstandard.ZstdDecompressor()
@@ -261,7 +288,7 @@ class WeChatDBReader:
                 logger.warning("Failed to load %s (%s), will re-extract passively", self.key_file, e)
 
         logger.info("Extracting WeChat 4.x DB keys passively (read-only ReadProcessMemory)...")
-        from wechatauto import db as wadb
+        wadb, _ = _import_wechatauto_safely()
 
         wdb = wadb.WeChatDB()
         self.account_dir = Path(wdb.account_dir)
@@ -284,10 +311,8 @@ class WeChatDBReader:
 
     def _ensure_media_downloader(self):
         if self._media_dl is None:
-            from wechatauto.db import WeChatDB
-            from wechatauto.media import MediaDownloader
-
-            self._media_dl = MediaDownloader(WeChatDB())
+            wadb, wamedia = _import_wechatauto_safely()
+            self._media_dl = wamedia.MediaDownloader(wadb.WeChatDB())
         if not self.image_aes_key or self.image_xor_key is None:
             res = self._media_dl.detect_image_key()
             if res:

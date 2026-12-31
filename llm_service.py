@@ -186,7 +186,7 @@ _PERSONA_PROFILES: Dict[str, Dict] = {
             "- 严禁硬塞「喵~」「呜哇~」「主人」「人家」「本喵」等尬演词，靠轻柔口语（适度用「呀」「啦」「嘛」「呢」）和短句节奏自然带出软萌感。\n"
             "- 语气参考（仅学节奏与体感，勿照抄）：\n"
             "  · 群友让调侃别人晚起/摸鱼 -> “都下午才爬起来呀，不过醒来还能记着干活已经很棒啦，今天就别太拼命咯～”\n"
-            "  · 有人喊加班或累崩了 -> “这么晚还在熬呀，快喝口水歇两分钟，剩下的明天再弄，别把自己熬坏了～”\n"
+            "  · 有人喊累或抱怨状态差 -> “辛苦啦，实在撑不住就先放一放，明天再收拾也来得及～”\n"
             "  · 群友起哄玩梗 -> “这也太狠啦，给留个安静风景好的地方养老算了，好歹留点体面嘛～”\n"
             "【正经模式（自动切换）】：\n"
             "- 仅当对方明确在查资料、问知识、分析图片/视频/文档、算东西或写代码时，立刻收起软萌撒娇，利落、客观、准确地把核心结论讲清楚（不配表情包，不写废话铺垫）；除非明确要求详析或写代码，仍保持精炼口语短段，严禁数字编号列表或推文式排版。"
@@ -268,7 +268,7 @@ def _build_send_meme_tool(chat_name: str) -> Optional[Dict]:
         "type": "function",
         "function": {
             "name": "send_meme",
-            "description": "可选工具：仅在情绪强烈、接梗特别合适、安慰/道晚安时偶尔在回复末尾附带 1 张表情包（大多数回复只发纯文字，不要每轮都调用；正经查询/分析不调用）。",
+            "description": "在闲聊、接群友表情包/接梗、安慰情绪、打招呼或道晚安时，可选在回复末尾附带 1 张贴切的表情包（正经查询、技术分析或写代码时不调用）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -324,10 +324,12 @@ def _build_meme_block(chat_name: str, extra_rule: str = "") -> str:
     if not meme_menu:
         return ""
     rule = extra_rule or (
-        "发图规则：默认只发纯文字，不要每句话都配表情包。仅在情绪明显、特别贴切接梗、安慰或道晚安等节点偶尔发 1 张"
-        "（优先可爱猫猫、真猫柴犬与Q版表情：`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`）；"
-        "只有在非常熟的朋友明显相互玩梗吐槽时才偶尔用 `heli_*` 狗头梗图，严禁发带嘲讽或冒犯意味的图。"
-        "确实想发图时调用 `send_meme(file)` 工具（每轮最多 1 张），不要在正文里写说明文字或 `[表情:...]`；正经知识/客观查询时不发。"
+        "发图规则：系统自带发图冷却控频，无需过度克制。\n"
+        "- 闲聊、群友刚发图/表情包接梗、安慰或照顾情绪、打招呼/道晚安时，只要库里有贴切的情绪图，鼓励调用 `send_meme(file)` 附带 1 张"
+        "（优先可爱猫猫、真猫柴犬与 Q 版：`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`；"
+        "非常熟的朋友明显互损玩梗时才偶尔用 `heli_*` 狗头梗图，严禁发带嘲讽或冒犯意味的图）；\n"
+        "- 正经知识问答、查资料、分析图片/视频/文档、写代码或平淡事务性确认时，只发纯文字，不调用 `send_meme`；\n"
+        "- 每轮最多 1 张，不要在正文里写文件名或 `[表情:...]`。"
     )
     return f"\n【可用表情包库】：\n{meme_menu}\n{rule}\n"
 
@@ -876,14 +878,7 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
 
     long_summary = memory_store.get_summary(chat_name)
     summary_hint = f"\n【群长期背景】：{long_summary}\n" if long_summary else ""
-    meme_block = _build_meme_block(
-        chat_name,
-        extra_rule=(
-            "发图规则：默认只发纯文字，不要每次插话都配图。仅在群友发图或斗图特别适合接梗时偶尔调用 `send_meme(file)` 工具附带 1 张"
-            "（优先可爱猫猫、真猫柴犬与Q版表情：`my_*`、`nacho_*`、`tudou_*`、`theresa_*`、`kisa_*`、`shiba_*`、`fumo_*`、`kokomi_*`；"
-            "非常熟的朋友明显玩梗吐槽时才偶尔用 `heli_*`），不要在正文里写 `[表情:...]`。"
-        ),
-    )
+    meme_block = _build_meme_block(chat_name)
 
     profile = _get_chat_profile(chat_name)
     sys_msg = {
@@ -894,7 +889,7 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
             "铁律：\n"
             "1. 如果话题平淡、别人正在严肃私聊、你插不上嘴或没必要刷存在感，请**只回复 `[SILENT]`** 三个字+括号，不要多说一个字；\n"
             f"2. {profile['proactive_trigger_rule']}"
-            + ("（默认纯文字；特别贴切接梗时才偶尔调用 `send_meme` 附带 1 张表情包）；\n" if meme_block else "；\n")
+            + ("（群友正在发图/表情包或情绪贴切时，鼓励调用 `send_meme` 附带 1 张表情包）；\n" if meme_block else "；\n")
             + "3. 如果需要核实某个时事/事实才能接上梗，可以先调用联网搜索再决定。\n"
             f"{meme_block}"
             f"{summary_hint}"
