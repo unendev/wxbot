@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import re
-import socket
 import threading
 import time
 from datetime import datetime
@@ -49,31 +48,19 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.7"))
 
 GEMINI_PRIMARY_URL = os.getenv(
     "GEMINI_PRIMARY_URL",
-    os.getenv("GEMINI_8300_URL", "http://192.168.50.193:7860/v1/chat/completions"),
+    "http://192.168.50.193:7860/v1/chat/completions",
 ).strip()
-GEMINI_PRIMARY_API_KEY = os.getenv(
-    "GEMINI_PRIMARY_API_KEY",
-    os.getenv("GEMINI_8300_API_KEY", "sk-geminixxxxx"),
-).strip()
-GEMINI_PRIMARY_MODEL = os.getenv(
-    "GEMINI_PRIMARY_MODEL",
-    os.getenv("GEMINI_8300_MODEL", "gemini-helium-search"),
-).strip()
-GEMINI_PRIMARY_ENABLED = os.getenv(
-    "GEMINI_PRIMARY_ENABLED",
-    os.getenv("GEMINI_8300_PRIMARY", "true"),
-).strip().lower() in ("1", "true", "yes", "on")
-GEMINI_PRIMARY_PROXY_PORT = int(
-    os.getenv("GEMINI_PRIMARY_PROXY_PORT", os.getenv("GEMINI_8300_PROXY_PORT", "7897"))
+GEMINI_PRIMARY_API_KEY = os.getenv("GEMINI_PRIMARY_API_KEY", "sk-geminixxxxx").strip()
+GEMINI_PRIMARY_MODEL = os.getenv("GEMINI_PRIMARY_MODEL", "gemini-helium-search").strip()
+GEMINI_PRIMARY_ENABLED = os.getenv("GEMINI_PRIMARY_ENABLED", "true").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
 )
 GEMINI_PRIMARY_PORT = urlparse(GEMINI_PRIMARY_URL).port or 7860
-_gemini_host = urlparse(GEMINI_PRIMARY_URL).hostname or ""
 _default_yt_proxies = ["http://127.0.0.1:7895", "http://127.0.0.1:7897"]
-if _gemini_host and GEMINI_PRIMARY_PROXY_PORT > 0:
-    _lan_proxy = f"http://{_gemini_host}:{GEMINI_PRIMARY_PROXY_PORT}"
-    if _lan_proxy not in _default_yt_proxies:
-        _default_yt_proxies.append(_lan_proxy)
-_env_yt_proxies = os.getenv("YOUTUBE_PROXY_URLS", os.getenv("YOUTUBE_PROXY_URL", "")).strip()
+_env_yt_proxies = os.getenv("YOUTUBE_PROXY_URLS", "").strip()
 YOUTUBE_PROXY_URLS: List[str] = (
     [p.strip() for p in _env_yt_proxies.split(",") if p.strip()]
     if _env_yt_proxies
@@ -617,14 +604,6 @@ def _is_gemini_available() -> bool:
     if not host:
         return False
 
-    if GEMINI_PRIMARY_PROXY_PORT > 0:
-        try:
-            with socket.create_connection((host, GEMINI_PRIMARY_PROXY_PORT), timeout=0.6):
-                pass
-        except Exception as e:
-            _mark_gemini_unhealthy(f"proxy {host}:{GEMINI_PRIMARY_PROXY_PORT} unreachable: {e}")
-            return False
-
     try:
         health_url = f"{parsed.scheme}://{host}:{port}/health"
         r = _direct_request("GET", health_url, timeout=(0.8, 1.0))
@@ -632,9 +611,8 @@ def _is_gemini_available() -> bool:
             _mark_gemini_unhealthy(f"/health HTTP {r.status_code}")
             return False
         info = r.json()
-        pool = info.get("accountPool") or {}
-        if isinstance(pool, dict) and "available" in pool and int(pool.get("available") or 0) <= 0:
-            _mark_gemini_unhealthy(f"no available accounts in Gemini-{port} pool")
+        if isinstance(info, dict) and info.get("status") not in (None, "ok"):
+            _mark_gemini_unhealthy(f"/health status={info.get('status')}")
             return False
     except Exception as e:
         _mark_gemini_unhealthy(f"/health check failed: {e}")
