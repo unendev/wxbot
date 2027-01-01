@@ -126,6 +126,7 @@ TOOLS_SCHEMA = [
 
 MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
 _MEME_TAG_RE = MEME_TAG_RE
+_LEAKED_MEME_NOTE_RE = re.compile(r"\s*[（(]\s*已附带表情\s*[:：]\s*[^）)]*[）)]\s*")
 _MEMES_INDEX_PATH = Path(__file__).parent / "memes" / "index.json"
 _memes_cache: Dict = {"sig": None, "items": []}
 _memes_cache_lock = threading.Lock()
@@ -340,6 +341,7 @@ def clean_markdown_to_text(md_text: str) -> str:
     t = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", t)
     t = re.sub(r"\s*\[cite:\s*[\d,\s]+\]", "", t)
     t = re.sub(r"^(?:\[\d{1,2}(?:-\d{1,2}\s+)?\d{1,2}:\d{2}\]\s*)+", "", t)
+    t = _LEAKED_MEME_NOTE_RE.sub(" ", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
