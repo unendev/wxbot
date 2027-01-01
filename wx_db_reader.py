@@ -909,20 +909,23 @@ class WeChatDBReader:
             return ""
 
         matched: Optional[Path] = None
-        for attempt in range(4):
+        max_attempts = 12 if msg_ts else 4
+        fresh_cutoff = (msg_ts - 10) if msg_ts else 0
+        for attempt in range(max_attempts):
             cands = [
                 p for p in file_root.rglob("*")
                 if p.is_file() and match_same_doc_name(p.name, filename) and p.stat().st_size > 0
             ]
             if cands:
                 newest = max(cands, key=lambda p: p.stat().st_mtime)
-                matched = newest
-                # 若命中刚刚落盘的新文件则立即返回；若仅看到旧版本则短暂等待微信写入 (1) 新版
-                if not msg_ts or newest.stat().st_mtime >= (msg_ts - 10):
+                if not msg_ts or newest.stat().st_mtime >= fresh_cutoff:
+                    matched = newest
                     break
-            if attempt < 3:
+            if attempt < max_attempts - 1:
                 time.sleep(0.4)
         if not matched:
+            if msg_ts:
+                logger.warning("Timed out waiting for fresh attachment '%s' (msg_ts=%d); refusing stale fallback", filename, msg_ts)
             return ""
         try:
             text = _extract_document_text(matched, max_chars=max_chars)
