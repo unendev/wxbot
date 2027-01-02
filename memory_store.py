@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-本地 SQLite 长期记忆存储 (WAL 模式 + FTS5 检索 + 后台滚动摘要)
+本地 SQLite 长期记忆存储 (WAL 模式 + 多词相关度检索/上下文定位 + 后台滚动摘要 + 会话长期档案)
 特性：
 1. 轻量持久化：记录所有私聊与群聊观察消息，重启不丢失；
-2. 极低 Token 开销：仅注入约 250 字长期事实摘要，历史细节通过 search_memory 按需召回；
+2. 低 Token 开销：常驻注入精简长期记忆摘要与会话长期档案，历史细节通过 search_memory 按需召回与上下文定位；
 3. 后台异步浓缩：每新增 20 条未摘要消息，在守护线程中自动更新摘要，绝不阻塞实时回复。
 """
 import logging
@@ -19,6 +19,15 @@ logger = logging.getLogger("wxbot.memory")
 DB_PATH = Path(__file__).parent / "wxbot_memory.db"
 GROUP_NOTES_DIR = Path(__file__).parent / "group_notes"
 SUMMARIZE_THRESHOLD = 20
+MESSAGE_CONTENT_MAX_CHARS = 6000
+GROUP_NOTE_MAX_CHARS = 2400
+SUMMARY_ITEM_SNIPPET_CHARS = 400
+SUMMARY_MAX_CHARS = 1200
+SEARCH_SNIPPET_MAX_CHARS = 600
+AROUND_ITEM_MAX_CHARS = 1200
+AROUND_OUTPUT_MAX_CHARS = 4800
+
+_SEARCH_SPLIT_RE = re.compile(r"[\s,，。！？?!、/；;：:()（）\[\]【】\"'“”‘’]+")
 
 DEFAULT_DIET_NOTE_TEMPLATE = """# 家庭饮食档案（饮食群）
 
@@ -108,7 +117,7 @@ def append_message(chat_name: str, role: str, content: str, sender_name: str = "
         try:
             cur = conn.execute(
                 "INSERT INTO messages_log (chat_name, role, sender_name, content, ts) VALUES (?, ?, ?, ?, ?)",
-                (chat_name, role, sender_name or "", content[:4000], now),
+                (chat_name, role, sender_name or "", content[:MESSAGE_CONTENT_MAX_CHARS], now),
             )
             conn.commit()
             return int(cur.lastrowid or 0)
@@ -148,36 +157,179 @@ def get_recent_messages(chat_name: str, limit: int = 12) -> List[Tuple[str, str,
             conn.close()
 
 
-def search_memory(chat_name: str, query: str, limit: int = 6) -> str:
-    """按关键词检索该会话历史记录，返回格式化的精简记忆片段"""
-    keywords = [k.strip() for k in query.replace("，", " ").replace("？", " ").split() if len(k.strip()) >= 2]
-    if not keywords:
-        keywords = [query.strip()] if query.strip() else []
-    if not keywords:
-        return "未提供有效检索关键词。"
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _extract_centered_snippet(text: str, keywords: List[str], max_len: int = SEARCH_SNIPPET_MAX_CHARS) -> str:
+    """若文本超过 max_len，定位最早命中的关键词并以其为中心截取窗口片段。"""
+    if not text or len(text) <= max_len:
+        return text or ""
+    lower_text = text.lower()
+    best_pos = -1
+    for kw in keywords:
+        if not kw:
+            continue
+        pos = lower_text.find(kw.lower())
+        if pos >= 0 and (best_pos < 0 or pos < best_pos):
+            best_pos = pos
+    if best_pos < 0:
+        return text[:max_len].rstrip() + "..."
+    half_before = max_len // 3
+    start = max(0, best_pos - half_before)
+    end = start + max_len
+    if end > len(text):
+        end = len(text)
+        start = max(0, end - max_len)
+    snippet = text[start:end]
+    if start > 0:
+        snippet = "..." + snippet.lstrip()
+    if end < len(text):
+        snippet = snippet.rstrip() + "..."
+    return snippet
+
+
+def _format_around_line(msg_id: int, role: str, sender: str, content: str, ts: int, is_target: bool, max_chars: int) -> str:
+    t_str = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "--:--"
+    who = "我(机器人)" if role == "assistant" else (sender or "对方")
+    body = content or ""
+    if len(body) > max_chars:
+        body = body[:max_chars].rstrip() + "..."
+    prefix = "* " if is_target else ""
+    return f"{prefix}[#{msg_id} {t_str}] {who}: {body}"
+
+
+def _search_memory_around(chat_name: str, target_id: int) -> str:
+    """严格在当前会话内读取指定编号记录及其前后相邻对话（前 2 条 + 目标 + 后 3 条）。"""
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            target_row = conn.execute(
+                "SELECT id, role, sender_name, content, ts FROM messages_log "
+                "WHERE chat_name = ? AND id = ?",
+                (chat_name, target_id),
+            ).fetchone()
+            if not target_row:
+                return f"当前会话的历史记忆中未找到编号为 #{target_id} 的记录。"
+            before_rows = conn.execute(
+                "SELECT id, role, sender_name, content, ts FROM messages_log "
+                "WHERE chat_name = ? AND id < ? ORDER BY id DESC LIMIT 2",
+                (chat_name, target_id),
+            ).fetchall()
+            after_rows = conn.execute(
+                "SELECT id, role, sender_name, content, ts FROM messages_log "
+                "WHERE chat_name = ? AND id > ? ORDER BY id ASC LIMIT 3",
+                (chat_name, target_id),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    before_rows.reverse()
+    rows = before_rows + [target_row] + after_rows
+    lines = [
+        _format_around_line(mid, role, sender, content, ts, mid == target_id, AROUND_ITEM_MAX_CHARS)
+        for mid, role, sender, content, ts in rows
+    ]
+    result = "\n".join(lines)
+    if len(result) <= AROUND_OUTPUT_MAX_CHARS:
+        return result
+
+    # 超出总预算时优先保留目标消息完整度，按比例收缩相邻记录
+    target_idx = len(before_rows)
+    target_line = lines[target_idx]
+    neighbor_count = len(rows) - 1
+    if neighbor_count > 0:
+        remaining = max(0, AROUND_OUTPUT_MAX_CHARS - len(target_line) - neighbor_count)
+        neighbor_cap = max(80, (remaining // neighbor_count) - 40)
+        lines = [
+            target_line if idx == target_idx
+            else _format_around_line(mid, role, sender, content, ts, False, neighbor_cap)
+            for idx, (mid, role, sender, content, ts) in enumerate(rows)
+        ]
+        result = "\n".join(lines)
+    if len(result) > AROUND_OUTPUT_MAX_CHARS:
+        result = result[:AROUND_OUTPUT_MAX_CHARS - 3].rstrip() + "..."
+    return result
+
+
+def search_memory(chat_name: str, query: str = "", limit: int = 8, around_id: Optional[int] = None) -> str:
+    """检索当前会话历史记录：传 around_id 定位完整前后文，否则按多词相关度召回关键词居中片段。"""
+    if around_id is not None:
+        try:
+            target_id = int(around_id)
+        except (TypeError, ValueError):
+            return "around_id 必须是正整数编号。"
+        if target_id <= 0:
+            return "around_id 必须是正整数编号。"
+        return _search_memory_around(chat_name, target_id)
+
+    raw_query = (query or "").strip()
+    if not raw_query:
+        return "未提供有效检索关键词或消息编号。"
+
+    seen = set()
+    tokens: List[str] = []
+    for part in _SEARCH_SPLIT_RE.split(raw_query):
+        tok = part.strip()
+        if len(tok) >= 2:
+            key = tok.lower()
+            if key not in seen:
+                seen.add(key)
+                tokens.append(tok)
+                if len(tokens) >= 8:
+                    break
+    if not tokens:
+        tokens = [raw_query]
+
+    try:
+        clamped_limit = max(1, min(12, int(limit)))
+    except (TypeError, ValueError):
+        clamped_limit = 8
+
+    score_terms: List[str] = []
+    score_params: List[object] = []
+    if len(tokens) > 1:
+        score_terms.append("(CASE WHEN content LIKE ? ESCAPE '\\' THEN 3 ELSE 0 END)")
+        score_params.append(f"%{_escape_like(raw_query)}%")
+    for tok in tokens:
+        score_terms.append("(CASE WHEN content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)")
+        score_params.append(f"%{_escape_like(tok)}%")
+    score_expr = " + ".join(score_terms)
+
+    where_clauses = " OR ".join("content LIKE ? ESCAPE '\\'" for _ in tokens)
+    where_params = [f"%{_escape_like(tok)}%" for tok in tokens]
+    params = score_params + [chat_name] + where_params + [clamped_limit]
 
     with _db_lock:
         conn = _get_conn()
         try:
-            clauses = " OR ".join("content LIKE ?" for _ in keywords[:5])
-            params = [chat_name] + [f"%{k}%" for k in keywords[:5]] + [limit]
             rows = conn.execute(
-                f"SELECT role, sender_name, content, ts FROM messages_log "
-                f"WHERE chat_name = ? AND ({clauses}) ORDER BY id DESC LIMIT ?",
+                f"SELECT id, role, sender_name, content, ts, ({score_expr}) AS score "
+                f"FROM messages_log "
+                f"WHERE chat_name = ? AND ({where_clauses}) "
+                f"ORDER BY score DESC, id DESC LIMIT ?",
                 params,
             ).fetchall()
         finally:
             conn.close()
 
     if not rows:
-        return f"历史记忆中未找到与「{query}」相关的记录。"
+        return f"历史记忆中未找到与「{raw_query}」相关的记录。"
 
-    rows.reverse()
+    rows.sort(key=lambda r: r[0])
+    any_truncated = False
     lines = []
-    for role, sender, content, ts in rows:
-        t_str = time.strftime("%m-%d %H:%M", time.localtime(ts))
+    for msg_id, role, sender, content, ts, _score in rows:
+        t_str = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "--:--"
         who = "我(机器人)" if role == "assistant" else (sender or "对方")
-        lines.append(f"[{t_str}] {who}: {content[:180]}")
+        text = content or ""
+        if len(text) > SEARCH_SNIPPET_MAX_CHARS:
+            any_truncated = True
+        snippet = _extract_centered_snippet(text, tokens, max_len=SEARCH_SNIPPET_MAX_CHARS)
+        lines.append(f"[#{msg_id} {t_str}] {who}: {snippet}")
+
+    if any_truncated:
+        lines.append("提示：如需查看某条记录的完整原文及前后对话，可传 around_id=<编号> 再次调用 search_memory。")
     return "\n".join(lines)
 
 
@@ -190,7 +342,7 @@ def _safe_note_path(chat_name: str) -> Path:
 
 
 def get_group_note(chat_name: str) -> str:
-    """读取本群专属 Markdown 档案；若为饮食群且首次使用则初始化干净模板"""
+    """读取当前会话专属 Markdown 档案；若为饮食群且首次使用则初始化干净模板"""
     if not chat_name:
         return ""
     p = _safe_note_path(chat_name)
@@ -210,11 +362,11 @@ def get_group_note(chat_name: str) -> str:
 
 
 def save_group_note(chat_name: str, content: str) -> str:
-    """安全更新本群专属 Markdown 档案（限制在 group_notes/ 目录内，总长不超过 1500 字）"""
+    """安全更新当前会话专属 Markdown 档案（限制在 group_notes/ 目录内，总长不超过 2400 字）"""
     if not chat_name or not (content or "").strip():
         return "档案内容为空，未更新。"
     p = _safe_note_path(chat_name)
-    clean_content = content.strip()[:1500]
+    clean_content = content.strip()[:GROUP_NOTE_MAX_CHARS]
     try:
         p.write_text(clean_content + "\n", encoding="utf-8")
         logger.info("[%s] Group note updated (%s, %d chars)", chat_name, p.name, len(clean_content))
@@ -326,11 +478,12 @@ def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], st
             transcript_lines = []
             for _, role, sender, content in pending_rows:
                 who = "机器人" if role == "assistant" else (sender or "群友")
-                transcript_lines.append(f"{who}: {content[:140]}")
+                transcript_lines.append(f"{who}: {content[:SUMMARY_ITEM_SNIPPET_CHARS]}")
             transcript = "\n".join(transcript_lines)
 
             new_summary = summarizer_fn(old_summary, transcript)
             if new_summary and new_summary != old_summary:
+                saved_summary = new_summary[:SUMMARY_MAX_CHARS]
                 with _db_lock:
                     conn = _get_conn()
                     try:
@@ -343,10 +496,10 @@ def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], st
                                 last_summarized_id = excluded.last_summarized_id,
                                 updated_at = excluded.updated_at
                             """,
-                            (chat_name, new_summary[:600], new_last_id, int(time.time())),
+                            (chat_name, saved_summary, new_last_id, int(time.time())),
                         )
                         conn.commit()
-                        logger.info("[%s] Long-term memory summary updated (%d chars)", chat_name, len(new_summary))
+                        logger.info("[%s] Long-term memory summary updated (%d chars)", chat_name, len(saved_summary))
                     finally:
                         conn.close()
         except Exception as e:

@@ -2,8 +2,8 @@
 """
 大模型对话服务、联网工具调用与长期记忆协同层
 支持特性：
-1. Function Calling 联网工具：web_search / fetch_url / search_memory
-2. 本地 SQLite 长期记忆：自动记录群聊/私聊流水、注入精简事实摘要、后台异步浓缩
+1. Function Calling 联网与记忆工具：web_search / fetch_url / search_memory / update_group_note / search_files
+2. 本地 SQLite 长期记忆：自动记录群聊/私聊流水、注入长期摘要与会话档案、后台异步浓缩
 3. 多模态视觉输入 + 30 轮滑动上下文
 4. 克制型真人水群判定 (maybe_proactive_reply)
 """
@@ -79,7 +79,9 @@ _gemini_state: Dict[str, Dict[str, float]] = {}
 _gemini_lock = threading.Lock()
 
 MAX_HISTORY_TURNS = 30
+MAX_HISTORY_MESSAGES = MAX_HISTORY_TURNS * 2
 MAX_HISTORY_IMAGE_TURNS = 4
+TOOL_RESULT_MAX_CHARS = 5500
 memory_pool: Dict[str, Dict] = {}
 _memory_lock = threading.Lock()
 
@@ -90,13 +92,23 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "search_memory",
-            "description": "从当前会话的长期记忆库中按关键词检索历史对话记录（如之前聊过的人、事、约定、链接等）。",
+            "description": (
+                "从当前会话的长期记忆库中检索历史对话记录。"
+                "传 query 时按多词相关度召回最匹配的片段（返回带 #编号 的命中摘要）；"
+                "传 around_id 时读取该编号记录的完整原文及前后相邻对话，用于展开被截断的细节。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "要回忆的关键词"}
+                    "query": {
+                        "type": "string",
+                        "description": "要回忆的关键词（多个关键词可用空格分隔，与 around_id 二选一）",
+                    },
+                    "around_id": {
+                        "type": "integer",
+                        "description": "查看某条历史记录的完整原文及前后上下文时传入其 #编号（如 123）",
+                    },
                 },
-                "required": ["query"],
             },
         },
     },
@@ -104,11 +116,19 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "update_group_note",
-            "description": "更新并保存当前群/会话的专属结构化 Markdown 档案（如家庭成员忌口与健康偏好、厨具与常备食材、近期饮食记录等）。每当聊到值得长期保留的新情况时，将新信息合并进完整档案并调用此工具保存，总字数控制在 450 字以内。",
+            "description": (
+                "更新并保存当前会话的长期结构化 Markdown 档案。"
+                "既适用于家庭/饮食群（家庭成员忌口与健康偏好、厨具与常备食材、近期饮食记录等），"
+                "也适用于一般私聊或项目讨论（进行中的想法或项目、已敲定的方案与决策、已否决的方向与踩坑、关键规格/参数、重要约定与待办事项等）。"
+                "每当聊到值得长期保留的新进展或偏好时，将新信息合并进完整档案并保存，注意保留既有重要决策，总字数尽量精炼在 1200 字以内。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "content": {"type": "string", "description": "合并更新后的完整 Markdown 档案文本（450字以内）"}
+                    "content": {
+                        "type": "string",
+                        "description": "合并更新后的完整 Markdown 档案文本（建议控制在 1200 字以内）",
+                    }
                 },
                 "required": ["content"],
             },
@@ -118,7 +138,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "search_files",
-            "description": "搜索或分页读取微信本地已接收的文档附件（.docx / .pdf / .txt / .md）。不传 filename 时列出/按关键词筛选文件列表；传入 filename 时读取对应文件正文（支持 offset 分段续读超过 6000 字的内容）。",
+            "description": "搜索或分页读取微信本地已接收的文档附件（.docx / .pdf / .txt / .md）。不传 filename 时列出/按关键词筛选文件列表；传入 filename 时读取对应文件正文（支持 offset 分段续读超过 4000 字的内容）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -354,7 +374,7 @@ def clean_markdown_to_text(md_text: str) -> str:
     return t.strip()
 
 
-def _hydrate_history_from_db(chat_name: str, limit: int = 20) -> List[Dict]:
+def _hydrate_history_from_db(chat_name: str, limit: int = MAX_HISTORY_MESSAGES) -> List[Dict]:
     """冷启动或首次唤醒时，从本地 SQLite 恢复最近 N 条对话作为初始上下文（仅给 user 标时间戳防模仿）"""
     rows = memory_store.get_recent_messages(chat_name, limit=limit)
     hydrated: List[Dict] = []
@@ -397,7 +417,7 @@ def get_or_create_session(chat_name: str) -> List[Dict]:
     with _memory_lock:
         if chat_name not in memory_pool:
             memory_pool[chat_name] = {
-                "history": _hydrate_history_from_db(chat_name, limit=20),
+                "history": _hydrate_history_from_db(chat_name, limit=MAX_HISTORY_MESSAGES),
                 "last_time": now,
             }
         else:
@@ -427,7 +447,7 @@ def record_observer_message(chat_name: str, sender_name: str, text: str):
         if chat_name not in memory_pool:
             # 刚写入 DB 的消息已被 _hydrate_history_from_db 包含，不重复追加
             memory_pool[chat_name] = {
-                "history": _hydrate_history_from_db(chat_name, limit=20),
+                "history": _hydrate_history_from_db(chat_name, limit=MAX_HISTORY_MESSAGES),
                 "last_time": now,
             }
             return
@@ -439,8 +459,8 @@ def record_observer_message(chat_name: str, sender_name: str, text: str):
                 history[-1]["content"] = merged
                 return
         history.append({"role": "user", "content": line})
-        if len(history) > MAX_HISTORY_TURNS * 2:
-            memory_pool[chat_name]["history"] = history[-MAX_HISTORY_TURNS * 2:]
+        if len(history) > MAX_HISTORY_MESSAGES:
+            memory_pool[chat_name]["history"] = history[-MAX_HISTORY_MESSAGES:]
 
 
 def _encode_image_blocks(image_paths: Optional[List[Path]], chat_name: str = "wxbot") -> List[Dict]:
@@ -490,7 +510,7 @@ def _search_local_files(chat_name: str, query: str = "", filename: str = "", off
         fp = matched[0]
         try:
             start = max(0, int(offset or 0))
-            chunk = _extract_document_text(fp, max_chars=3000, offset=start)
+            chunk = _extract_document_text(fp, max_chars=4000, offset=start)
             if not chunk:
                 return f"文件 '{fp.name}' 在偏移 {start} 处已无更多文字。"
             return f"【文件：{fp.name}（offset={start}，返回 {len(chunk)} 字）】：\n{chunk}"
@@ -517,7 +537,17 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
         args = {}
 
     if fn_name == "search_memory":
-        return memory_store.search_memory(chat_name, args.get("query", ""))
+        query_str = str(args.get("query") or "")
+        raw_around = args.get("around_id")
+        around_id: Optional[int] = None
+        if raw_around is not None and str(raw_around).strip() != "":
+            try:
+                parsed_id = int(raw_around)
+                if parsed_id > 0 or not query_str.strip():
+                    around_id = parsed_id
+            except (TypeError, ValueError):
+                around_id = None
+        return memory_store.search_memory(chat_name, query=query_str, around_id=around_id)
     if fn_name == "search_files":
         return _search_local_files(
             chat_name=chat_name,
@@ -531,15 +561,16 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
 
 
 def _summarize_history(old_summary: str, transcript: str) -> str:
-    """由后台线程调用，将新增对话浓缩进 ~250 字长期记忆摘要"""
+    """由后台线程调用，将新增对话浓缩进长期记忆摘要（<= 600 字）"""
     if not LLM_API_URL or not LLM_API_KEY:
         return old_summary
     prompt = (
         "请把下面新增的聊天记录提炼合并到既有长期记忆摘要中。\n"
         "要求：\n"
-        "1. 只保留有长期价值的客观事实：群友/对方的称呼、身份偏好、关键约定、常聊梗、重要事件；\n"
-        "2. 剔除寒暄废话和一次性琐事；\n"
-        "3. 输出纯文本，总字数严格控制在 250 字以内。\n\n"
+        "1. 保留进行中的想法、项目或研发主线：核心目标、已敲定的技术/产品决策、已否决的方向与踩坑、当前进度与待决问题；\n"
+        "2. 保留有长期价值的客观事实：群友/对方的称呼、身份偏好、关键约定、常聊话题与重要事件；\n"
+        "3. 剔除寒暄废话和已过时的琐事；若旧决策被推翻，直接用最新结论覆盖旧结论；\n"
+        "4. 输出干净纯文本，总字数严格控制在 600 字以内。\n\n"
         f"【既有摘要】：{old_summary or '（无）'}\n\n"
         f"【新增对话】：\n{transcript}"
     )
@@ -553,7 +584,7 @@ def _summarize_history(old_summary: str, transcript: str) -> str:
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.2,
             },
-            timeout=20,
+            timeout=30,
         )
         if resp.status_code == 200:
             txt = (resp.json()["choices"][0]["message"].get("content") or "").strip()
@@ -568,7 +599,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     long_summary = memory_store.get_summary(chat_name)
     group_note = memory_store.get_group_note(chat_name)
     memory_block = f"\n【长期记忆摘要】：\n{long_summary}\n" if long_summary else ""
-    note_block = f"\n【本群专属档案】：\n{group_note}\n" if group_note else ""
+    note_block = f"\n【本会话长期档案】：\n{group_note}\n" if group_note else ""
 
     profile = _get_chat_profile(chat_name)
     meme_block = _build_meme_block(chat_name)
@@ -582,7 +613,9 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "能力与工具：\n"
             "1. 消息同时附带图片和前后多段文字时，结合图片自主判断关联内容，自动忽略无关插话。\n"
             "2. 涉及时事、新发布的产品/模型、天气、汇率或不确定的实时事实时，必须主动利用实时联网搜索核实后再答，严禁凭旧记忆瞎猜。\n"
-            "3. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 检索；需要查找或续读以前发过的 Word/PDF/TXT/MD 文件时，可调用 `search_files`；需要长期记住结构化偏好/档案时，调用 `update_group_note` 保存。\n"
+            "3. 需要回忆更早以前聊过的内容时，可调用 `search_memory` 按关键词检索或传 `around_id` 展开某条记录的完整前后文；"
+            "需要列出或续读以前发过的 Word/PDF/TXT/MD 附件时，可调用 `search_files`；"
+            "每当持续推进的想法/项目有新进展、关键决策或约束被敲定/推翻，或出现值得长期记住的偏好与约定（含家庭/饮食档案）时，主动调用 `update_group_note` 合并保存。\n"
             f"{meme_block}"
             f"{note_block}"
             f"{memory_block}"
@@ -726,7 +759,7 @@ def _post_chat_endpoint(
             working_msgs.append({
                 "role": "tool",
                 "tool_call_id": tc.get("id", ""),
-                "content": result_str[:3500],
+                "content": result_str[:TOOL_RESULT_MAX_CHARS],
             })
     return None
 
@@ -858,8 +891,8 @@ def call_llm(
                 cur_hist.append({"role": "user", "content": final_user_msg})
                 cur_hist.append({"role": "assistant", "content": reply_for_mem})
                 _trim_history_images(cur_hist)
-                if len(cur_hist) > MAX_HISTORY_TURNS * 2:
-                    memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_TURNS * 2:]
+                if len(cur_hist) > MAX_HISTORY_MESSAGES:
+                    memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_MESSAGES:]
                 mem_turns = len(memory_pool[chat_name]["history"]) // 2
 
             logger.info(
@@ -935,8 +968,8 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
         with _memory_lock:
             cur_hist = memory_pool.setdefault(chat_name, {"history": [], "last_time": time.time()})["history"]
             cur_hist.append({"role": "assistant", "content": reply_for_mem})
-            if len(cur_hist) > MAX_HISTORY_TURNS * 2:
-                memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_TURNS * 2:]
+            if len(cur_hist) > MAX_HISTORY_MESSAGES:
+                memory_pool[chat_name]["history"] = cur_hist[-MAX_HISTORY_MESSAGES:]
 
         logger.info("[%s] Proactive group interjection triggered: '%s'", chat_name, clean_reply)
         return clean_reply
