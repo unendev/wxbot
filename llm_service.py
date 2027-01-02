@@ -50,6 +50,12 @@ GEMINI_PRIMARY_URL = os.getenv(
     "GEMINI_PRIMARY_URL",
     "http://192.168.50.193:7860/v1/chat/completions",
 ).strip()
+_env_gemini_urls = os.getenv("GEMINI_PRIMARY_URLS", "").strip()
+GEMINI_PRIMARY_URLS: List[str] = (
+    [u.strip() for u in _env_gemini_urls.split(",") if u.strip()]
+    if _env_gemini_urls
+    else ([GEMINI_PRIMARY_URL] if GEMINI_PRIMARY_URL else [])
+)
 GEMINI_PRIMARY_API_KEY = os.getenv("GEMINI_PRIMARY_API_KEY", "sk-geminixxxxx").strip()
 GEMINI_PRIMARY_MODEL = os.getenv("GEMINI_PRIMARY_MODEL", "gemini-helium-search").strip()
 GEMINI_PRIMARY_ENABLED = os.getenv("GEMINI_PRIMARY_ENABLED", "true").strip().lower() in (
@@ -59,6 +65,8 @@ GEMINI_PRIMARY_ENABLED = os.getenv("GEMINI_PRIMARY_ENABLED", "true").strip().low
     "on",
 )
 GEMINI_PRIMARY_PORT = urlparse(GEMINI_PRIMARY_URL).port or 7860
+GEMINI_CF_ACCESS_CLIENT_ID = os.getenv("GEMINI_CF_ACCESS_CLIENT_ID", "").strip()
+GEMINI_CF_ACCESS_CLIENT_SECRET = os.getenv("GEMINI_CF_ACCESS_CLIENT_SECRET", "").strip()
 _default_yt_proxies = ["http://127.0.0.1:7895", "http://127.0.0.1:7897"]
 _env_yt_proxies = os.getenv("YOUTUBE_PROXY_URLS", "").strip()
 YOUTUBE_PROXY_URLS: List[str] = (
@@ -67,7 +75,7 @@ YOUTUBE_PROXY_URLS: List[str] = (
     else _default_yt_proxies
 )
 
-_gemini_state = {"healthy_until": 0.0, "cooldown_until": 0.0}
+_gemini_state: Dict[str, Dict[str, float]] = {}
 _gemini_lock = threading.Lock()
 
 MAX_HISTORY_TURNS = 30
@@ -582,47 +590,69 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     }
 
 
-def _mark_gemini_unhealthy(reason: str = ""):
+def _gemini_extra_headers(url: str) -> Dict[str, str]:
+    parsed = urlparse(url)
+    if parsed.scheme == "https" and GEMINI_CF_ACCESS_CLIENT_ID and GEMINI_CF_ACCESS_CLIENT_SECRET:
+        return {
+            "CF-Access-Client-Id": GEMINI_CF_ACCESS_CLIENT_ID,
+            "CF-Access-Client-Secret": GEMINI_CF_ACCESS_CLIENT_SECRET,
+        }
+    return {}
+
+
+def _gemini_health_url(api_url: str) -> str:
+    parsed = urlparse(api_url)
+    if not parsed.hostname:
+        return ""
+    host_part = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+    return f"{parsed.scheme}://{host_part}/health"
+
+
+def _mark_gemini_unhealthy(reason: str = "", url: str = ""):
+    key = url or GEMINI_PRIMARY_URL
     with _gemini_lock:
-        _gemini_state["healthy_until"] = 0.0
-        _gemini_state["cooldown_until"] = time.time() + 120.0
+        _gemini_state[key] = {"healthy_until": 0.0, "cooldown_until": time.time() + 120.0}
     if reason:
-        logger.warning("Gemini-%d marked unhealthy for 120s (%s), falling back to DeepSeek", GEMINI_PRIMARY_PORT, reason)
+        logger.warning("Gemini (%s) marked unhealthy for 120s (%s)", key, reason)
 
 
-def _is_gemini_available() -> bool:
-    if not GEMINI_PRIMARY_URL:
+def _is_gemini_url_available(api_url: str) -> bool:
+    if not api_url:
         return False
     now = time.time()
     with _gemini_lock:
-        if now < _gemini_state["cooldown_until"]:
+        st = _gemini_state.get(api_url) or {"healthy_until": 0.0, "cooldown_until": 0.0}
+        if now < st["cooldown_until"]:
             return False
-        if now < _gemini_state["healthy_until"]:
+        if now < st["healthy_until"]:
             return True
 
-    parsed = urlparse(GEMINI_PRIMARY_URL)
-    host = parsed.hostname
-    port = parsed.port or GEMINI_PRIMARY_PORT
-    if not host:
+    health_url = _gemini_health_url(api_url)
+    if not health_url:
         return False
-
+    parsed = urlparse(api_url)
+    is_remote = parsed.scheme == "https"
+    probe_timeout = (2.0, 3.0) if is_remote else (0.8, 1.0)
     try:
-        health_url = f"{parsed.scheme}://{host}:{port}/health"
-        r = _direct_request("GET", health_url, timeout=(0.8, 1.0))
+        r = _direct_request("GET", health_url, headers=_gemini_extra_headers(api_url), timeout=probe_timeout)
         if r.status_code != 200:
-            _mark_gemini_unhealthy(f"/health HTTP {r.status_code}")
+            _mark_gemini_unhealthy(f"/health HTTP {r.status_code}", api_url)
             return False
         info = r.json()
         if isinstance(info, dict) and info.get("status") not in (None, "ok"):
-            _mark_gemini_unhealthy(f"/health status={info.get('status')}")
+            _mark_gemini_unhealthy(f"/health status={info.get('status')}", api_url)
             return False
     except Exception as e:
-        _mark_gemini_unhealthy(f"/health check failed: {e}")
+        _mark_gemini_unhealthy(f"/health check failed: {e}", api_url)
         return False
 
     with _gemini_lock:
-        _gemini_state["healthy_until"] = time.time() + 15.0
+        _gemini_state[api_url] = {"healthy_until": time.time() + 15.0, "cooldown_until": 0.0}
     return True
+
+
+def _is_gemini_available() -> bool:
+    return any(_is_gemini_url_available(u) for u in GEMINI_PRIMARY_URLS)
 
 
 def _post_chat_endpoint(
@@ -634,8 +664,11 @@ def _post_chat_endpoint(
     tools_schema: List[Dict],
     temperature: float = 0.7,
     req_timeout=(3.0, 35),
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
     working_msgs = list(messages)
     chosen_meme: Optional[str] = None
 
@@ -704,25 +737,29 @@ def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: flo
     if meme_tool:
         active_tools.append(meme_tool)
 
-    if GEMINI_PRIMARY_ENABLED and _is_gemini_available():
+    if GEMINI_PRIMARY_ENABLED:
         std_tools = [t for t in active_tools if t.get("type") == "function"]
-        try:
-            ans = _post_chat_endpoint(
-                chat_name=chat_name,
-                api_url=GEMINI_PRIMARY_URL,
-                api_key=GEMINI_PRIMARY_API_KEY,
-                model_name=GEMINI_PRIMARY_MODEL,
-                messages=messages,
-                tools_schema=std_tools,
-                temperature=temperature,
-                req_timeout=(2.5, 45),
-            )
-            if ans:
-                logger.info("[%s] Answered via Gemini-%d (%s)", chat_name, GEMINI_PRIMARY_PORT, GEMINI_PRIMARY_MODEL)
-                return ans
-            _mark_gemini_unhealthy("empty or error response")
-        except Exception as e:
-            _mark_gemini_unhealthy(str(e))
+        for g_url in GEMINI_PRIMARY_URLS:
+            if not _is_gemini_url_available(g_url):
+                continue
+            try:
+                ans = _post_chat_endpoint(
+                    chat_name=chat_name,
+                    api_url=g_url,
+                    api_key=GEMINI_PRIMARY_API_KEY,
+                    model_name=GEMINI_PRIMARY_MODEL,
+                    messages=messages,
+                    tools_schema=std_tools,
+                    temperature=temperature,
+                    req_timeout=(3.0, 45),
+                    extra_headers=_gemini_extra_headers(g_url),
+                )
+                if ans:
+                    logger.info("[%s] Answered via Gemini (%s | %s)", chat_name, urlparse(g_url).netloc, GEMINI_PRIMARY_MODEL)
+                    return ans
+                _mark_gemini_unhealthy("empty or error response", g_url)
+            except Exception as e:
+                _mark_gemini_unhealthy(str(e), g_url)
 
     ans = _post_chat_endpoint(
         chat_name=chat_name,
