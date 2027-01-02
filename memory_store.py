@@ -7,6 +7,7 @@
 3. 后台异步浓缩：每新增 20 条未摘要消息，在守护线程中自动更新摘要，绝不阻塞实时回复。
 """
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -28,6 +29,7 @@ AROUND_ITEM_MAX_CHARS = 1200
 AROUND_OUTPUT_MAX_CHARS = 4800
 
 _SEARCH_SPLIT_RE = re.compile(r"[\s,，。！？?!、/；;：:()（）\[\]【】\"'“”‘’]+")
+_CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]{4,}")
 
 DEFAULT_DIET_NOTE_TEMPLATE = """# 家庭饮食档案（饮食群）
 
@@ -42,6 +44,7 @@ DEFAULT_DIET_NOTE_TEMPLATE = """# 家庭饮食档案（饮食群）
 """
 
 _db_lock = threading.Lock()
+_note_lock = threading.Lock()
 _summarizing_chats = set()
 
 
@@ -159,6 +162,21 @@ def get_recent_messages(chat_name: str, limit: int = 12) -> List[Tuple[str, str,
 
 def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _extract_cjk_bigrams(text: str, max_grams: int = 12) -> List[str]:
+    """从长度 >= 4 的连续中文片段中提取去重后的 2 字重叠片段，用于无空格中文长词兜底检索。"""
+    seen = set()
+    grams: List[str] = []
+    for span in _CJK_SPAN_RE.findall(text or ""):
+        for i in range(len(span) - 1):
+            bg = span[i : i + 2]
+            if bg not in seen:
+                seen.add(bg)
+                grams.append(bg)
+                if len(grams) >= max_grams:
+                    return grams
+    return grams
 
 
 def _extract_centered_snippet(text: str, keywords: List[str], max_len: int = SEARCH_SNIPPET_MAX_CHARS) -> str:
@@ -300,6 +318,7 @@ def search_memory(chat_name: str, query: str = "", limit: int = 8, around_id: Op
     where_params = [f"%{_escape_like(tok)}%" for tok in tokens]
     params = score_params + [chat_name] + where_params + [clamped_limit]
 
+    snippet_keywords = tokens
     with _db_lock:
         conn = _get_conn()
         try:
@@ -310,6 +329,27 @@ def search_memory(chat_name: str, query: str = "", limit: int = 8, around_id: Op
                 f"ORDER BY score DESC, id DESC LIMIT ?",
                 params,
             ).fetchall()
+            if not rows:
+                bigrams = _extract_cjk_bigrams(raw_query)
+                if len(bigrams) >= 2:
+                    bg_patterns = [f"%{_escape_like(bg)}%" for bg in bigrams]
+                    bg_score_expr = " + ".join(
+                        "(CASE WHEN content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)"
+                        for _ in bigrams
+                    )
+                    bg_where = " OR ".join("content LIKE ? ESCAPE '\\'" for _ in bigrams)
+                    bg_params = bg_patterns + [chat_name] + bg_patterns + [clamped_limit]
+                    rows = conn.execute(
+                        f"SELECT id, role, sender_name, content, ts, score FROM ("
+                        f"SELECT id, role, sender_name, content, ts, ({bg_score_expr}) AS score "
+                        f"FROM messages_log "
+                        f"WHERE chat_name = ? AND ({bg_where})"
+                        f") WHERE score >= 2 "
+                        f"ORDER BY score DESC, id DESC LIMIT ?",
+                        bg_params,
+                    ).fetchall()
+                    if rows:
+                        snippet_keywords = bigrams
         finally:
             conn.close()
 
@@ -325,7 +365,7 @@ def search_memory(chat_name: str, query: str = "", limit: int = 8, around_id: Op
         text = content or ""
         if len(text) > SEARCH_SNIPPET_MAX_CHARS:
             any_truncated = True
-        snippet = _extract_centered_snippet(text, tokens, max_len=SEARCH_SNIPPET_MAX_CHARS)
+        snippet = _extract_centered_snippet(text, snippet_keywords, max_len=SEARCH_SNIPPET_MAX_CHARS)
         lines.append(f"[#{msg_id} {t_str}] {who}: {snippet}")
 
     if any_truncated:
@@ -361,19 +401,54 @@ def get_group_note(chat_name: str) -> str:
         return ""
 
 
-def save_group_note(chat_name: str, content: str) -> str:
+def save_group_note(chat_name: str, content: str, force: bool = False) -> str:
     """安全更新当前会话专属 Markdown 档案（限制在 group_notes/ 目录内，总长不超过 2400 字）"""
     if not chat_name or not (content or "").strip():
         return "档案内容为空，未更新。"
     p = _safe_note_path(chat_name)
     clean_content = content.strip()[:GROUP_NOTE_MAX_CHARS]
-    try:
-        p.write_text(clean_content + "\n", encoding="utf-8")
-        logger.info("[%s] Group note updated (%s, %d chars)", chat_name, p.name, len(clean_content))
-        return f"已更新档案 {p.name}（{len(clean_content)} 字）。"
-    except Exception as e:
-        logger.warning("save_group_note error: %s", e)
-        return f"档案写入失败: {e}"
+    with _note_lock:
+        old_content = ""
+        if p.exists():
+            try:
+                old_content = p.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception as e:
+                logger.warning("save_group_note read existing error: %s", e)
+
+        if not force and len(old_content) >= 200 and len(clean_content) < int(len(old_content) * 0.45):
+            return (
+                f"拒绝覆盖：原档案有 {len(old_content)} 字，新内容仅 {len(clean_content)} 字（疑似漏合并已有要点）。"
+                "请保留原档案中仍有效的内容后再合并更新；若确需大幅精简或重写，请传 force=true。"
+            )
+
+        if old_content and old_content != clean_content:
+            bak_p = p.with_suffix(".md.bak")
+            bak_tmp = p.with_suffix(".md.bak.tmp")
+            try:
+                bak_tmp.write_text(old_content + "\n", encoding="utf-8")
+                os.replace(bak_tmp, bak_p)
+            except Exception as e:
+                logger.warning("save_group_note backup error: %s", e)
+                try:
+                    if bak_tmp.exists():
+                        bak_tmp.unlink()
+                except Exception:
+                    pass
+
+        tmp_p = p.with_suffix(".md.tmp")
+        try:
+            tmp_p.write_text(clean_content + "\n", encoding="utf-8")
+            os.replace(tmp_p, p)
+            logger.info("[%s] Group note updated (%s, %d chars)", chat_name, p.name, len(clean_content))
+            return f"已更新档案 {p.name}（{len(clean_content)} 字）。"
+        except Exception as e:
+            try:
+                if tmp_p.exists():
+                    tmp_p.unlink()
+            except Exception:
+                pass
+            logger.warning("save_group_note error: %s", e)
+            return f"档案写入失败: {e}"
 
 
 def record_chat_file(chat_name: str, filename: str) -> None:
@@ -447,7 +522,7 @@ def rename_chat_memory(old_name: str, new_name: str):
             logger.warning("rename_chat_memory note rename error: %s", e)
 
 
-def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], str]):
+def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], Optional[str]]):
     """若未摘要消息达到阈值，则在后台线程浓缩长期记忆"""
     with _db_lock:
         if chat_name in _summarizing_chats:
@@ -482,26 +557,34 @@ def maybe_summarize_async(chat_name: str, summarizer_fn: Callable[[str, str], st
             transcript = "\n".join(transcript_lines)
 
             new_summary = summarizer_fn(old_summary, transcript)
-            if new_summary and new_summary != old_summary:
-                saved_summary = new_summary[:SUMMARY_MAX_CHARS]
-                with _db_lock:
-                    conn = _get_conn()
-                    try:
-                        conn.execute(
-                            """
-                            INSERT INTO chat_summaries (chat_name, summary, last_summarized_id, updated_at)
-                            VALUES (?, ?, ?, ?)
-                            ON CONFLICT(chat_name) DO UPDATE SET
-                                summary = excluded.summary,
-                                last_summarized_id = excluded.last_summarized_id,
-                                updated_at = excluded.updated_at
-                            """,
-                            (chat_name, saved_summary, new_last_id, int(time.time())),
-                        )
-                        conn.commit()
-                        logger.info("[%s] Long-term memory summary updated (%d chars)", chat_name, len(saved_summary))
-                    finally:
-                        conn.close()
+            if new_summary is None:
+                logger.warning(
+                    "[%s] Background memory summarization returned None; watermark kept at #%d",
+                    chat_name, last_id,
+                )
+                return
+            saved_summary = (new_summary.strip() or old_summary)[:SUMMARY_MAX_CHARS]
+            with _db_lock:
+                conn = _get_conn()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO chat_summaries (chat_name, summary, last_summarized_id, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(chat_name) DO UPDATE SET
+                            summary = excluded.summary,
+                            last_summarized_id = excluded.last_summarized_id,
+                            updated_at = excluded.updated_at
+                        """,
+                        (chat_name, saved_summary, new_last_id, int(time.time())),
+                    )
+                    conn.commit()
+                    logger.info(
+                        "[%s] Long-term memory summary synced to #%d (%d chars)",
+                        chat_name, new_last_id, len(saved_summary),
+                    )
+                finally:
+                    conn.close()
         except Exception as e:
             logger.warning("[%s] Background memory summarization failed: %s", chat_name, e)
         finally:

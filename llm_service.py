@@ -102,7 +102,7 @@ TOOLS_SCHEMA = [
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "要回忆的关键词（多个关键词可用空格分隔，与 around_id 二选一）",
+                        "description": "检索关键词，多个词请用空格分隔（中文请拆成 2~4 个核心短词，如 '游戏 经济 系统'，不要传整句长句；与 around_id 二选一）",
                     },
                     "around_id": {
                         "type": "integer",
@@ -128,7 +128,11 @@ TOOLS_SCHEMA = [
                     "content": {
                         "type": "string",
                         "description": "合并更新后的完整 Markdown 档案文本（建议控制在 1200 字以内）",
-                    }
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "是否允许大幅精简或重写原档案（默认 false；仅当用户明确要求清空/重写时传 true）",
+                    },
                 },
                 "required": ["content"],
             },
@@ -150,6 +154,8 @@ TOOLS_SCHEMA = [
         },
     },
 ]
+
+_PROACTIVE_EXCLUDED_TOOLS = frozenset({"update_group_note", "search_files"})
 
 
 MEME_TAG_RE = re.compile(r"\s*\[表情:([^\]]*)\]")
@@ -535,6 +541,8 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
         args = json.loads(args_raw) if args_raw else {}
     except Exception:
         args = {}
+    if not isinstance(args, dict):
+        args = {}
 
     if fn_name == "search_memory":
         query_str = str(args.get("query") or "")
@@ -549,28 +557,39 @@ def _execute_tool(chat_name: str, fn_name: str, args_raw: str) -> str:
                 around_id = None
         return memory_store.search_memory(chat_name, query=query_str, around_id=around_id)
     if fn_name == "search_files":
+        try:
+            offset = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
         return _search_local_files(
             chat_name=chat_name,
             query=str(args.get("query") or ""),
             filename=str(args.get("filename") or ""),
-            offset=int(args.get("offset") or 0),
+            offset=offset,
         )
     if fn_name == "update_group_note":
-        return memory_store.save_group_note(chat_name, args.get("content", ""))
+        raw_force = args.get("force", False)
+        force = (
+            raw_force.strip().lower() in ("1", "true", "yes")
+            if isinstance(raw_force, str)
+            else bool(raw_force)
+        )
+        return memory_store.save_group_note(chat_name, args.get("content", ""), force=force)
     return f"未知工具: {fn_name}"
 
 
-def _summarize_history(old_summary: str, transcript: str) -> str:
-    """由后台线程调用，将新增对话浓缩进长期记忆摘要（<= 600 字）"""
+def _summarize_history(old_summary: str, transcript: str) -> Optional[str]:
+    """由后台线程调用，将新增对话浓缩进长期记忆摘要（<= 600 字）；调用失败返回 None 避免推进水位线"""
     if not LLM_API_URL or not LLM_API_KEY:
-        return old_summary
+        return None
     prompt = (
         "请把下面新增的聊天记录提炼合并到既有长期记忆摘要中。\n"
         "要求：\n"
-        "1. 保留进行中的想法、项目或研发主线：核心目标、已敲定的技术/产品决策、已否决的方向与踩坑、当前进度与待决问题；\n"
-        "2. 保留有长期价值的客观事实：群友/对方的称呼、身份偏好、关键约定、常聊话题与重要事件；\n"
-        "3. 剔除寒暄废话和已过时的琐事；若旧决策被推翻，直接用最新结论覆盖旧结论；\n"
-        "4. 输出干净纯文本，总字数严格控制在 600 字以内。\n\n"
+        "1. 聚焦时间线背景、人物关系与偏好、重要事件以及主要话题的演进脉络；\n"
+        "2. 保留高层次的阶段性方向与客观事实，避免重复抄录冗长的细节规格或参数（详细规格由长期档案单独维护）；\n"
+        "3. 剔除寒暄废话和已过时的琐事；若旧背景被新进展推翻，直接用最新结论覆盖；\n"
+        "4. 若本批对话全是日常闲聊无新增长期信息，可直接原样输出既有摘要；\n"
+        "5. 输出干净纯文本，总字数严格控制在 600 字以内。\n\n"
         f"【既有摘要】：{old_summary or '（无）'}\n\n"
         f"【新增对话】：\n{transcript}"
     )
@@ -589,9 +608,10 @@ def _summarize_history(old_summary: str, transcript: str) -> str:
         if resp.status_code == 200:
             txt = (resp.json()["choices"][0]["message"].get("content") or "").strip()
             return clean_markdown_to_text(txt)
+        logger.warning("Summarizer call returned HTTP %d: %s", resp.status_code, resp.text[:160])
     except Exception as e:
         logger.warning("Summarizer call failed: %s", e)
-    return old_summary
+    return None
 
 
 def _build_system_prompt(chat_name: str) -> Dict[str, str]:
@@ -600,6 +620,12 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
     group_note = memory_store.get_group_note(chat_name)
     memory_block = f"\n【长期记忆摘要】：\n{long_summary}\n" if long_summary else ""
     note_block = f"\n【本会话长期档案】：\n{group_note}\n" if group_note else ""
+    memory_rule_block = (
+        "\n【记忆优先级】：【本会话长期档案】为权威最新状态板（记录当前决策、规格与偏好）；"
+        "当【长期记忆摘要】与【本会话长期档案】存在冲突时，一律以【本会话长期档案】为准。\n"
+        if (group_note or long_summary)
+        else ""
+    )
 
     profile = _get_chat_profile(chat_name)
     meme_block = _build_meme_block(chat_name)
@@ -617,6 +643,7 @@ def _build_system_prompt(chat_name: str) -> Dict[str, str]:
             "需要列出或续读以前发过的 Word/PDF/TXT/MD 附件时，可调用 `search_files`；"
             "每当持续推进的想法/项目有新进展、关键决策或约束被敲定/推翻，或出现值得长期记住的偏好与约定（含家庭/饮食档案）时，主动调用 `update_group_note` 合并保存。\n"
             f"{meme_block}"
+            f"{memory_rule_block}"
             f"{note_block}"
             f"{memory_block}"
         ),
@@ -704,6 +731,11 @@ def _post_chat_endpoint(
         headers.update(extra_headers)
     working_msgs = list(messages)
     chosen_meme: Optional[str] = None
+    allowed_fn_names = {
+        (t.get("function") or {}).get("name")
+        for t in (tools_schema or [])
+        if t.get("type") == "function"
+    }
 
     for step in range(4):
         payload = {
@@ -741,7 +773,9 @@ def _post_chat_endpoint(
             fn_name = fn_info.get("name", "")
             fn_args = fn_info.get("arguments", "{}")
             logger.info("[%s] Tool call -> %s(%s)", chat_name, fn_name, fn_args[:100])
-            if fn_name == "send_meme":
+            if fn_name not in allowed_fn_names:
+                result_str = f"当前模式不允许调用工具: {fn_name}"
+            elif fn_name == "send_meme":
                 try:
                     req_file = (json.loads(fn_args) or {}).get("file", "")
                 except Exception:
@@ -764,11 +798,25 @@ def _post_chat_endpoint(
     return None
 
 
-def _post_chat_with_tools(chat_name: str, messages: List[Dict], temperature: float = 0.7) -> str:
-    active_tools = list(TOOLS_SCHEMA)
+def _get_active_tools(chat_name: str, tool_mode: str = "chat") -> List[Dict]:
+    excluded = _PROACTIVE_EXCLUDED_TOOLS if tool_mode == "proactive" else frozenset()
+    active_tools = [
+        t for t in TOOLS_SCHEMA
+        if (t.get("function") or {}).get("name") not in excluded
+    ]
     meme_tool = _build_send_meme_tool(chat_name)
     if meme_tool:
         active_tools.append(meme_tool)
+    return active_tools
+
+
+def _post_chat_with_tools(
+    chat_name: str,
+    messages: List[Dict],
+    temperature: float = 0.7,
+    tool_mode: str = "chat",
+) -> str:
+    active_tools = _get_active_tools(chat_name, tool_mode=tool_mode)
 
     if GEMINI_PRIMARY_ENABLED:
         std_tools = [t for t in active_tools if t.get("type") == "function"]
@@ -954,7 +1002,7 @@ def maybe_proactive_reply(chat_name: str, image_paths: Optional[List[Path]] = No
         user_msg = {"role": "user", "content": prompt_text}
 
     try:
-        raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8)
+        raw = _post_chat_with_tools(chat_name, [sys_msg, user_msg], temperature=0.8, tool_mode="proactive")
         if not raw or "[SILENT]" in raw.upper():
             return ""
         clean_reply = clean_markdown_to_text(raw)
